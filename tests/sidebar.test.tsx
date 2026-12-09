@@ -136,3 +136,193 @@ describe("sidebar", () => {
     expect(screen.getByRole("link", { name: "登录页改版方案" })).toBeInTheDocument();
   });
 });
+
+describe("project actions", () => {
+  function response(body: unknown, ok = true): Response {
+    return { ok, json: async () => body } as Response;
+  }
+
+  it("opens the ⋯ menu with edit, rebind, open and delete", async () => {
+    const user = userEvent.setup();
+    render(<Sidebar projects={[BASE_PROJECT]} />);
+
+    await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
+
+    expect(screen.getByRole("menu", { name: "项目操作「官网改版」" })).toBeInTheDocument();
+    for (const label of ["编辑项目", "重新绑定文件夹", "在文件管理器中打开", "删除项目"]) {
+      expect(screen.getByRole("menuitem", { name: label })).toBeInTheDocument();
+    }
+  });
+
+  it("edits the project name and refreshes the sidebar", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue(
+      response({ data: { ...BASE_PROJECT, name: "新官网改版" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[BASE_PROJECT]} />);
+
+    await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
+    await user.click(screen.getByRole("menuitem", { name: "编辑项目" }));
+
+    expect(screen.getByRole("dialog", { name: "编辑项目" })).toBeInTheDocument();
+    const nameInput = screen.getByLabelText("项目名称");
+    expect(nameInput).toHaveValue("官网改版");
+    await user.clear(nameInput);
+    await user.type(nameInput, "新官网改版");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/projects/prj_1",
+      expect.objectContaining({ method: "PATCH" }),
+    );
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(body).toEqual({ name: "新官网改版", description: "" });
+  });
+
+  it("confirms deletion with the task count and file retention notice", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue(response({ data: { deleted: true } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[{ ...BASE_PROJECT, taskCount: 3 }]} />);
+
+    await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
+    await user.click(screen.getByRole("menuitem", { name: "删除项目" }));
+
+    const dialog = screen.getByRole("dialog", { name: "删除项目「官网改版」？" });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("3 个任务");
+    expect(dialog).toHaveTextContent("文件夹内容不会被删除");
+
+    await user.click(screen.getByRole("button", { name: "删除项目" }));
+
+    await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/"));
+    expect(fetchMock).toHaveBeenCalledWith("/api/projects/prj_1", { method: "DELETE" });
+    expect(nav.refresh).toHaveBeenCalled();
+  });
+
+  it("rebinds to a validated folder", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(response({ data: { ok: true, path: "/Users/demo/新文件夹" } }))
+      .mockResolvedValueOnce(
+        response({
+          data: {
+            project: { ...BASE_PROJECT, folderPath: "/Users/demo/新文件夹" },
+            migration: { copied: 0, skipped: 0, conflicts: 0, missing: 0 },
+            warning: null,
+          },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[BASE_PROJECT]} />);
+
+    await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
+    await user.click(screen.getByRole("menuitem", { name: "重新绑定文件夹" }));
+
+    expect(screen.getByRole("dialog", { name: "重新绑定文件夹" })).toBeInTheDocument();
+    await user.type(screen.getByLabelText("新文件夹"), "/Users/demo/新文件夹");
+    await user.click(screen.getByRole("button", { name: "校验" }));
+    await screen.findByText(/目录可写/);
+    await user.click(screen.getByRole("button", { name: "确认重新绑定" }));
+
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/projects/prj_1/folder/rebind",
+      expect.objectContaining({ method: "POST" }),
+    );
+    const body = JSON.parse(fetchMock.mock.calls[1][1].body as string);
+    expect(body).toEqual({ folder_path: "/Users/demo/新文件夹", migrate: true });
+  });
+
+  it("opens the task drawer for projects with more than five tasks", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue(
+      response({
+        data: [
+          {
+            id: "conv_1",
+            title: "登录页改版方案",
+            projectId: "prj_1",
+            projectName: "官网改版",
+            createdAt: "2026-12-09T10:00:00Z",
+            updatedAt: "2026-12-09T11:00:00Z",
+            messageCount: 3,
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[{ ...BASE_PROJECT, taskCount: 7 }]} />);
+
+    await user.click(screen.getByRole("button", { name: "展开「官网改版」任务" }));
+    await user.click(screen.getByRole("button", { name: "查看全部" }));
+
+    const drawer = await screen.findByRole("dialog", { name: "全部任务" });
+    expect(drawer).toHaveTextContent("登录页改版方案");
+    expect(drawer).toHaveTextContent("3 条消息");
+    expect(fetchMock).toHaveBeenCalledWith("/api/projects/prj_1/conversations");
+  });
+});
+
+describe("new project folder picker", () => {
+  it("fills and validates the folder returned by the runtime picker", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: { path: "/Users/demo/picked" } }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: { ok: true, path: "/Users/demo/picked" } }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[]} />);
+
+    await user.click(screen.getByRole("button", { name: "新建项目" }));
+    await user.click(screen.getByRole("button", { name: "选择" }));
+
+    await waitFor(() => expect(screen.getByLabelText("本地文件夹 *")).toHaveValue("/Users/demo/picked"));
+    expect(await screen.findByText(/目录可写/)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/runtime/folder-picker");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/runtime/folders/validate",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+});
+
+describe("new project creation", () => {
+  it("creates the project once the folder validates", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: { ok: true, path: "/Users/demo/新项目" } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: { ...BASE_PROJECT, id: "prj_new", name: "新项目" } }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[]} />);
+
+    await user.click(screen.getByRole("button", { name: "新建项目" }));
+    await user.type(screen.getByLabelText("项目名称"), "新项目");
+    await user.type(screen.getByLabelText("本地文件夹 *"), "/Users/demo/新项目");
+    await user.click(screen.getByRole("button", { name: "校验" }));
+    await screen.findByText(/目录可写/);
+    await user.click(screen.getByRole("button", { name: "创建项目" }));
+
+    await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/projects/prj_new"));
+    const body = JSON.parse(fetchMock.mock.calls[1][1].body as string);
+    expect(body).toEqual({
+      name: "新项目",
+      description: "",
+      folder_path: "/Users/demo/新项目",
+    });
+  });
+});

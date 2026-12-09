@@ -116,3 +116,26 @@ describe("conversations", () => {
     expect(others.map((item) => item.id)).toEqual([normalTask.conversation.id]);
   });
 });
+
+describe("folder availability guard", () => {
+  it("blocks sending and creating tasks when the project folder is unavailable", () => {
+    const db = createDatabase(":memory:");
+    const project = setupProject(db);
+    const created = createConversation(db, { project_id: project.id });
+    if (!created.ok) throw new Error("create failed");
+
+    fs.rmSync(project.folderPath, { recursive: true, force: true });
+
+    const send = addUserMessage(db, created.conversation.id, "还能发送吗");
+    expect(send.ok).toBe(false);
+    if (send.ok) return;
+    expect(send.code).toBe("folder_unavailable");
+    expect(send.status).toBe(409);
+    expect(getConversation(db, created.conversation.id)!.messageCount).toBe(0);
+
+    const another = createConversation(db, { project_id: project.id });
+    expect(another.ok).toBe(false);
+    if (another.ok) return;
+    expect(another.code).toBe("folder_unavailable");
+  });
+});

@@ -2,7 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GET as listProjects, POST as postProject } from "@/app/api/projects/route";
-import { GET as getProject } from "@/app/api/projects/[id]/route";
+import {
+  DELETE as deleteProjectRoute,
+  GET as getProject,
+  PATCH as patchProject,
+} from "@/app/api/projects/[id]/route";
+import { POST as verifyFolder } from "@/app/api/projects/[id]/folder/verify/route";
+import { GET as folderStatus } from "@/app/api/projects/[id]/folder/status/route";
+import { POST as rebindProjectRoute } from "@/app/api/projects/[id]/folder/rebind/route";
+import { GET as projectConversations } from "@/app/api/projects/[id]/conversations/route";
+import { POST as openFolderRoute } from "@/app/api/runtime/folders/open/route";
 import { POST as validateFolder } from "@/app/api/runtime/folders/validate/route";
 import { GET as listConversationsRoute, POST as postConversation } from "@/app/api/conversations/route";
 import {
@@ -145,5 +154,181 @@ describe("conversations API", () => {
     );
     expect(response.status).toBe(404);
     expect((await response.json()).error.code).toBe("conversation_not_found");
+  });
+});
+
+describe("project editing, rebinding and deletion API", () => {
+  async function createProjectViaApi(name: string, folderName: string) {
+    const folder = path.join(workspace, folderName);
+    fs.mkdirSync(folder, { recursive: true });
+    const response = await postProject(
+      jsonRequest("http://localhost/api/projects", "POST", { name, folder_path: folder }),
+    );
+    const payload = await response.json();
+    return payload.data as { id: string; name: string; folderPath: string };
+  }
+
+  it("edits only the name and description", async () => {
+    const project = await createProjectViaApi("可编辑项目", "editable");
+    const response = await patchProject(
+      jsonRequest(`http://localhost/api/projects/${project.id}`, "PATCH", {
+        name: "已改名",
+        description: "新的描述",
+        folder_path: "/tmp/should-be-ignored",
+      }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data.name).toBe("已改名");
+    expect(payload.data.description).toBe("新的描述");
+    expect(payload.data.folderPath).toBe(project.folderPath);
+  });
+
+  it("returns 409 when renaming onto an existing name", async () => {
+    const project = await createProjectViaApi("重名目标", "dup-target");
+    const other = await createProjectViaApi("重名来源", "dup-source");
+
+    const response = await patchProject(
+      jsonRequest(`http://localhost/api/projects/${other.id}`, "PATCH", { name: " 重名目标 " }),
+      { params: Promise.resolve({ id: other.id }) },
+    );
+    expect(response.status).toBe(409);
+    expect((await response.json()).error.code).toBe("duplicate_name");
+    expect(project.id).toBeTruthy();
+  });
+
+  it("re-verifies and reports a missing folder", async () => {
+    const project = await createProjectViaApi("会丢失的项目", "will-disappear");
+    fs.rmSync(project.folderPath, { recursive: true, force: true });
+
+    const response = await verifyFolder(
+      new Request(`http://localhost/api/projects/${project.id}/folder/verify`, { method: "POST" }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    const payload = await response.json();
+    expect(payload.data.folder_status).toBe("missing");
+
+    const status = await folderStatus(
+      new Request(`http://localhost/api/projects/${project.id}/folder/status`),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect((await status.json()).data.folder_status).toBe("missing");
+  });
+
+  it("rebinds a project to a new folder", async () => {
+    const project = await createProjectViaApi("重绑项目", "rebind-old");
+    const newFolder = path.join(workspace, "rebind-new");
+    fs.mkdirSync(newFolder, { recursive: true });
+
+    const response = await rebindProjectRoute(
+      jsonRequest(`http://localhost/api/projects/${project.id}/folder/rebind`, "POST", {
+        folder_path: newFolder,
+        migrate: true,
+      }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+
+    expect(response.status).toBe(200);
+    const payload = await response.json();
+    expect(payload.data.project.folderPath).toBe(fs.realpathSync(newFolder));
+    expect(payload.data.migration).toEqual({ copied: 0, skipped: 0, conflicts: 0, missing: 0 });
+    expect(fs.existsSync(path.join(project.folderPath, MARKER_FILE))).toBe(false);
+    expect(fs.existsSync(path.join(newFolder, MARKER_FILE))).toBe(true);
+  });
+
+  it("lists all tasks of a project for the drawer", async () => {
+    const project = await createProjectViaApi("任务抽屉项目", "drawer");
+    for (const title of ["任务一", "任务二"]) {
+      const created = await postConversation(
+        jsonRequest("http://localhost/api/conversations", "POST", {
+          project_id: project.id,
+          title,
+        }),
+      );
+      expect(created.status).toBe(201);
+    }
+
+    const response = await projectConversations(
+      new Request(`http://localhost/api/projects/${project.id}/conversations`),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    const payload = await response.json();
+    expect(payload.data.map((item: { title: string }) => item.title)).toEqual(["任务二", "任务一"]);
+  });
+
+  it("deletes application records but keeps the folder and its files", async () => {
+    const project = await createProjectViaApi("删除项目", "to-delete");
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { project_id: project.id }),
+    );
+    const conversation = (await created.json()).data;
+    fs.writeFileSync(path.join(project.folderPath, "runs", "keep.md"), "# keep");
+
+    const response = await deleteProjectRoute(
+      new Request(`http://localhost/api/projects/${project.id}`, { method: "DELETE" }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect(response.status).toBe(200);
+
+    const detail = await getProject(
+      new Request(`http://localhost/api/projects/${project.id}`),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect(detail.status).toBe(404);
+    expect(fs.existsSync(path.join(project.folderPath, MARKER_FILE))).toBe(false);
+    expect(fs.existsSync(path.join(project.folderPath, "runs", "keep.md"))).toBe(true);
+
+    const messages = await listMessagesRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}/messages`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(messages.status).toBe(404);
+  });
+
+  it("reports an unavailable picker or opens a missing folder without crashing", async () => {
+    const openResponse = await openFolderRoute(
+      jsonRequest("http://localhost/api/runtime/folders/open", "POST", {
+        path: path.join(workspace, "does-not-exist"),
+      }),
+    );
+    expect(openResponse.status).toBe(500);
+    expect((await openResponse.json()).error.code).toBe("open_failed");
+  });
+});
+
+describe("folder unavailable guard API", () => {
+  it("returns 409 for new tasks and messages when the folder disappeared", async () => {
+    const folder = path.join(workspace, "guard-folder");
+    fs.mkdirSync(folder, { recursive: true });
+    const created = await postProject(
+      jsonRequest("http://localhost/api/projects", "POST", {
+        name: "目录守卫",
+        folder_path: folder,
+      }),
+    );
+    const project = (await created.json()).data;
+    const conversationResponse = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { project_id: project.id }),
+    );
+    const conversation = (await conversationResponse.json()).data;
+
+    fs.rmSync(project.folderPath, { recursive: true, force: true });
+
+    const messageResponse = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "还能发送吗",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(messageResponse.status).toBe(409);
+    expect((await messageResponse.json()).error.code).toBe("folder_unavailable");
+
+    const taskResponse = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { project_id: project.id }),
+    );
+    expect(taskResponse.status).toBe(409);
+    expect((await taskResponse.json()).error.code).toBe("folder_unavailable");
   });
 });
