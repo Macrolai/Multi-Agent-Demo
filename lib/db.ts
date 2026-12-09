@@ -19,6 +19,7 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA_SQL);
+  ensureColumn(db, "schedule", "at_time", "TEXT");
   seedAgentProfiles(db);
   return db;
 }
@@ -32,6 +33,13 @@ export function getDb(): DB {
 export function resetDbForTests(): void {
   singleton?.close();
   singleton = null;
+}
+
+function ensureColumn(db: DB, table: string, column: string, type: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!columns.some((item) => item.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
 }
 
 function seedAgentProfiles(db: DB): void {

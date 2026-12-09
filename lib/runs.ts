@@ -10,6 +10,7 @@ import {
 import { addUserMessage, type ConversationSummary, getConversation } from "@/lib/conversations";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
+import { buildRunContext, linkMessageInputs } from "@/lib/attachments";
 import {
   finalizeRunArtifactStatus,
   rebuildProjectReadme,
@@ -164,11 +165,14 @@ export function startRunForConversation(
   db: DB,
   conversationId: string,
   content: string,
-): { ok: true; value: StartRunResult } | { ok: false; code: string; message: string; status: number } {
+  inputs: { attachmentIds?: unknown; contextRefIds?: unknown } = {},
+): { ok: true; value: StartRunResult & { warnings: string[] } } | { ok: false; code: string; message: string; status: number } {
   const cleanedContent = content.replace(/\[fail:(mark|michael|martin|max)\]\s*/gi, "").trim();
   const visibleContent = cleanedContent || content;
   const added = addUserMessage(db, conversationId, visibleContent);
   if (!added.ok) return added;
+
+  const { warnings } = linkMessageInputs(db, added.message.id, conversationId, inputs);
 
   const plan = planRun(content);
   const now = nowIso();
@@ -199,7 +203,12 @@ export function startRunForConversation(
 
   return {
     ok: true,
-    value: { run, messageId: added.message.id, conversation: added.conversation },
+    value: {
+      run,
+      messageId: added.message.id,
+      conversation: added.conversation,
+      warnings,
+    },
   };
 }
 
@@ -309,6 +318,7 @@ function skipRemaining(
 export interface ExecuteOptions {
   chunkDelayMs?: number;
   failAgent?: Exclude<AgentKey, "macro">;
+  directAgent?: Exclude<AgentKey, "macro">;
 }
 
 /** Serial orchestrator: Macro plan → Mark → Michael → Martin → Max → summary. */
@@ -326,8 +336,23 @@ export async function executeRun(
 
   const delay = options.chunkDelayMs ?? 35;
   const context = projectContext(db, run.conversationId);
+  const runContext = buildRunContext(db, runId);
   const input = run.userInput;
-  const plan = planRun(input);
+  let plan = planRun(input);
+  if (options.directAgent) {
+    const agent = options.directAgent;
+    plan = {
+      kind: "direct",
+      tasks: [
+        {
+          assigneeKey: agent,
+          title: `直接执行：${AGENTS[agent].purpose}`,
+          purpose: AGENTS[agent].purpose,
+          fileName: `${agent}-${AGENTS[agent].purpose}.md`,
+        },
+      ],
+    };
+  }
   const failToken = input.match(/\[fail:(mark|michael|martin|max)\]/)?.[1] as
     | Exclude<AgentKey, "macro">
     | undefined;
@@ -504,7 +529,7 @@ export async function executeRun(
       return getRun(db, runId)!;
     }
 
-    const output = generateAgentMarkdown(task.assigneeKey, input, context);
+    const output = generateAgentMarkdown(task.assigneeKey, input, context, runContext.text);
     let streamed = "";
     for (const chunk of chunkText(output)) {
       appendEvent(db, runId, "agent.delta", {

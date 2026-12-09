@@ -17,6 +17,10 @@ import { folderStatusLabel } from "@/lib/folder-status";
 import { getProject, verifyProject } from "@/lib/projects";
 import { getLatestRunForConversation } from "@/lib/runs";
 import { listConversationArtifacts } from "@/lib/artifacts";
+import {
+  listMessageAttachments,
+  listMessageContextRefs,
+} from "@/lib/attachments";
 
 export const dynamic = "force-dynamic";
 
@@ -43,14 +47,22 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
     : 0;
   const recent = listConversations(db, { limit: 20 });
 
-  const visiblePage = active
-    ? {
-        ...page,
-        items: page.items.filter(
-          (message) => message.senderType === "user" || message.runId !== latestRun?.id,
-        ),
-      }
-    : page;
+  const visibleItems = active
+    ? page.items.filter(
+        (message) => message.senderType === "user" || message.runId !== latestRun?.id,
+      )
+    : page.items;
+  const messageIds = visibleItems.map((message) => message.id);
+  const messageAttachments = listMessageAttachments(db, messageIds);
+  const messageRefs = listMessageContextRefs(db, messageIds);
+  const visiblePage = {
+    ...page,
+    items: visibleItems.map((message) => ({
+      ...message,
+      attachments: messageAttachments.get(message.id) ?? [],
+      contextRefs: messageRefs.get(message.id) ?? [],
+    })),
+  };
 
   const disabled = !usable || active;
   const disabledHint = active

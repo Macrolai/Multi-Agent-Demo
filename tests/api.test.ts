@@ -12,6 +12,16 @@ import { GET as folderStatus } from "@/app/api/projects/[id]/folder/status/route
 import { POST as rebindProjectRoute } from "@/app/api/projects/[id]/folder/rebind/route";
 import { GET as projectConversations } from "@/app/api/projects/[id]/conversations/route";
 import { POST as openFolderRoute } from "@/app/api/runtime/folders/open/route";
+import { POST as uploadAttachment } from "@/app/api/attachments/route";
+import { DELETE as deleteAttachmentRoute } from "@/app/api/attachments/[id]/route";
+import { GET as listSchedulesRoute, POST as createScheduleRoute } from "@/app/api/schedules/route";
+import {
+  DELETE as deleteScheduleRoute,
+  GET as getScheduleRoute,
+  PATCH as patchScheduleRoute,
+} from "@/app/api/schedules/[id]/route";
+import { POST as runScheduleRoute } from "@/app/api/schedules/[id]/run/route";
+import { GET as scheduleRunsRoute } from "@/app/api/schedules/[id]/runs/route";
 import {
   DELETE as deleteConversationRoute,
   GET as getConversationRoute,
@@ -554,5 +564,156 @@ describe("artifacts API", () => {
       { params: Promise.resolve({ id: project.id }) },
     );
     expect((await retryAll.json()).data.retried).toBe(0);
+  });
+});
+
+describe("attachments and context API", () => {
+  it("uploads a file, attaches it to a message and returns it with the message", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    const history = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { title: "历史上下文" }),
+    );
+    const historyConversation = (await history.json()).data;
+
+    const form = new FormData();
+    form.set("file", new File(["# 需求\n登录页改版"], "需求.md", { type: "text/markdown" }));
+    form.set("conversation_id", conversation.id);
+    const upload = await uploadAttachment(new Request("http://localhost/api/attachments", {
+      method: "POST",
+      body: form,
+    }));
+    expect(upload.status).toBe(201);
+    const attachment = (await upload.json()).data;
+    expect(attachment.name).toBe("需求.md");
+    expect(attachment.kind).toBe("text");
+
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "参考附件做方案",
+        attachment_ids: [attachment.id],
+        context_ref_ids: [historyConversation.id],
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(sent.status).toBe(201);
+    const sentPayload = await sent.json();
+    expect(sentPayload.data.warnings).toEqual([]);
+
+    const messages = await listMessagesRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}/messages?limit=10`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const items = (await messages.json()).data.items;
+    expect(items[0].attachments).toHaveLength(1);
+    expect(items[0].attachments[0].name).toBe("需求.md");
+    expect(items[0].contextRefs[0].title).toBe("历史上下文");
+
+    const blocked = await deleteAttachmentRoute(
+      new Request(`http://localhost/api/attachments/${attachment.id}`, { method: "DELETE" }),
+      { params: Promise.resolve({ id: attachment.id }) },
+    );
+    expect(blocked.status).toBe(400);
+    expect((await blocked.json()).error.code).toBe("attachment_in_use");
+  });
+
+  it("rejects an upload without a file", async () => {
+    const upload = await uploadAttachment(
+      new Request("http://localhost/api/attachments", { method: "POST", body: new FormData() }),
+    );
+    expect(upload.status).toBe(400);
+    expect((await upload.json()).error.code).toBe("file_required");
+  });
+});
+
+describe("schedules API", () => {
+  it("creates, lists, runs, edits and deletes a schedule", async () => {
+    const created = await createScheduleRoute(
+      jsonRequest("http://localhost/api/schedules", "POST", {
+        name: "每日需求梳理",
+        mode: "direct",
+        target_agent_key: "martin",
+        input_text: "梳理今天的待办需求",
+        frequency: "daily",
+        at: "09:00",
+      }),
+    );
+    expect(created.status).toBe(201);
+    const schedule = (await created.json()).data;
+    expect(schedule.enabled).toBe(true);
+    expect(schedule.nextRunAt).toBeTruthy();
+
+    const list = await listSchedulesRoute();
+    expect((await list.json()).data.map((item: { id: string }) => item.id)).toContain(schedule.id);
+
+    const detail = await getScheduleRoute(
+      new Request(`http://localhost/api/schedules/${schedule.id}`),
+      { params: Promise.resolve({ id: schedule.id }) },
+    );
+    expect((await detail.json()).data.schedule.id).toBe(schedule.id);
+
+    const modeSwitch = await patchScheduleRoute(
+      jsonRequest(`http://localhost/api/schedules/${schedule.id}`, "PATCH", {
+        mode: "decompose",
+      }),
+      { params: Promise.resolve({ id: schedule.id }) },
+    );
+    expect(modeSwitch.status).toBe(400);
+    expect((await modeSwitch.json()).error.code).toBe("invalid_mode");
+
+    const run = await runScheduleRoute(
+      new Request(`http://localhost/api/schedules/${schedule.id}/run`, { method: "POST" }),
+      { params: Promise.resolve({ id: schedule.id }) },
+    );
+    expect(run.status).toBe(200);
+    const runPayload = await run.json();
+    expect(runPayload.data.status).toBe("succeeded");
+    expect(runPayload.data.runId).toBeTruthy();
+
+    const history = await scheduleRunsRoute(
+      new Request(`http://localhost/api/schedules/${schedule.id}/runs`),
+      { params: Promise.resolve({ id: schedule.id }) },
+    );
+    expect((await history.json()).data[0].status).toBe("succeeded");
+
+    const deleted = await deleteScheduleRoute(
+      new Request(`http://localhost/api/schedules/${schedule.id}`, { method: "DELETE" }),
+      { params: Promise.resolve({ id: schedule.id }) },
+    );
+    expect(deleted.status).toBe(200);
+  });
+
+  it("rejects a direct schedule without a target role", async () => {
+    const response = await createScheduleRoute(
+      jsonRequest("http://localhost/api/schedules", "POST", {
+        name: "缺角色",
+        mode: "direct",
+        input_text: "内容",
+        frequency: "daily",
+        at: "09:00",
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.code).toBe("invalid_target_agent");
+  });
+});
+
+describe("attachment limits API", () => {
+  it("rejects more than five attachments on one message", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    const response = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "太多附件",
+        attachment_ids: ["a1", "a2", "a3", "a4", "a5", "a6"],
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.code).toBe("too_many_files");
   });
 });

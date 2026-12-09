@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS schedule (
   input_text TEXT NOT NULL DEFAULT '',
   project_id TEXT REFERENCES project(id) ON DELETE SET NULL,
   frequency TEXT NOT NULL,
+  at_time TEXT,
   cron_expr TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   next_run_at TEXT,

@@ -32,6 +32,28 @@ function MessageRow({
           title={new Date(message.createdAt).toLocaleString("zh-CN")}
         >
           {message.contentMd}
+          {message.attachments?.length || message.contextRefs?.length ? (
+            <span className="mt-2 flex flex-wrap gap-1.5">
+              {message.attachments?.map((attachment) => (
+                <span
+                  key={attachment.id}
+                  className="inline-flex h-[26px] max-w-[220px] items-center gap-1 rounded-m bg-surface-base px-2 text-caption text-ink-secondary"
+                >
+                  <span aria-hidden>{attachment.kind === "image" ? "🖼" : "📄"}</span>
+                  <span className="truncate">{attachment.name}</span>
+                </span>
+              ))}
+              {message.contextRefs?.map((ref) => (
+                <span
+                  key={ref.id}
+                  className="inline-flex h-[26px] max-w-[220px] items-center gap-1 rounded-m bg-brand-tint8 px-2 text-caption text-brand-text"
+                >
+                  <span aria-hidden>↗</span>
+                  <span className="truncate">{ref.title}</span>
+                </span>
+              ))}
+            </span>
+          ) : null}
         </div>
       </div>
     );

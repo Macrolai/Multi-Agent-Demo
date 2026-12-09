@@ -168,7 +168,7 @@ export interface ProjectContext {
 }
 
 /** Deterministic offline fallback used when no LLM gateway is configured. */
-export function generateAgentMarkdown(
+function generateAgentMarkdownCore(
   agent: Exclude<AgentKey, "macro">,
   goal: string,
   project: ProjectContext | null,
@@ -199,7 +199,7 @@ export function generateAgentMarkdown(
         "2. 空态、错误态与禁用态均有文案，不出现空白页面。",
         "3. 关键操作可通过键盘完成，焦点可见。",
         "",
-        "> 下一步建议：由 Michael 给出结构与接口约定，Martín 再排实现。",
+        "> 下一步建议：由 Michael 给出结构与接口约定，Martin 再排实现。",
       ].join("\n");
 
     case "michael":
@@ -259,6 +259,18 @@ export function generateAgentMarkdown(
         "以上路径可在本地 Demo 环境稳定复现；外部 LLM 波动不在本轮结论内。",
       ].join("\n");
   }
+}
+
+export function generateAgentMarkdown(
+  agent: Exclude<AgentKey, "macro">,
+  goal: string,
+  project: ProjectContext | null,
+  referenceText?: string,
+): string {
+  const base = generateAgentMarkdownCore(agent, goal, project);
+  if (!referenceText?.trim()) return base;
+  const excerpt = referenceText.length > 1500 ? `${referenceText.slice(0, 1500)}\n（参考资料已截断）` : referenceText;
+  return `${base}\n\n### 参考资料\n${excerpt}`;
 }
 
 export function generateMacroSummary(

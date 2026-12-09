@@ -20,6 +20,8 @@ export interface MessageSummary {
   contentMd: string;
   runId: string | null;
   createdAt: string;
+  attachments?: { id: string; name: string; size: number; kind: "text" | "image" }[];
+  contextRefs?: { id: string; title: string }[];
 }
 
 interface ConversationRow {
