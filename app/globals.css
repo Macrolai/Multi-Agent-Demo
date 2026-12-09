@@ -1,0 +1,120 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-base: #fcfcfb;
+  --bg-secondary: #f8f8f6;
+  --bg-tertiary: #f3f3f0;
+  --bg-elevated: #ffffff;
+  --bg-hover: rgba(12, 12, 12, 0.05);
+  --bg-active: rgba(12, 12, 12, 0.08);
+  --ink-primary: rgba(12, 12, 12, 0.95);
+  --ink-secondary: rgba(12, 12, 12, 0.55);
+  --ink-tertiary: rgba(12, 12, 12, 0.3);
+  --ink-inverse: rgba(255, 255, 255, 0.95);
+  --border-subtle: rgba(12, 12, 12, 0.08);
+  --border-default: rgba(12, 12, 12, 0.12);
+  --border-strong: rgba(12, 12, 12, 0.16);
+  --brand: #4267ff;
+  --brand-hover: #425ce1;
+  --brand-text: #425ce1;
+  --brand-tint-8: rgba(61, 99, 255, 0.08);
+  --brand-tint-12: rgba(61, 99, 255, 0.12);
+  --brand-tint-30: rgba(61, 99, 255, 0.3);
+  --danger: #c9444a;
+  --danger-tint: rgba(201, 68, 74, 0.1);
+  --success: #2f7d4f;
+  --warn: #b7791f;
+  --ink-dark: #1d1d1c;
+  --ink-darkest: #171716;
+  --focus-ring: 0 0 0 2px rgba(61, 99, 255, 0.3);
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  body {
+    @apply bg-surface-base font-sans text-body text-ink-primary antialiased;
+  }
+
+  ::selection {
+    background: var(--brand-tint-12);
+  }
+
+  :focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+
+  button,
+  [role="button"] {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+@layer utilities {
+  .greeting {
+    font-size: 28px;
+    line-height: 36px;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+  }
+
+  @media (min-width: 1024px) {
+    .greeting {
+      font-size: 32px;
+      line-height: 40px;
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .greeting {
+      font-size: 40px;
+      line-height: 48px;
+    }
+  }
+
+  .animate-enter {
+    animation: enter 240ms ease-out both;
+  }
+
+  .animate-message {
+    animation: message-in 160ms ease-out both;
+  }
+}
+
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes message-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

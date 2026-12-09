@@ -1,0 +1,16 @@
+node_modules/
+.next/
+out/
+coverage/
+data/
+demo-workspace/
+*.log
+*.tsbuildinfo
+.DS_Store
+.env*.local
+.multica/
+.claude/
+.multica-quick-create-description.md
+CLAUDE.md
+AGENTS.md
+description.md
