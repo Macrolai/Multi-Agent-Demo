@@ -53,6 +53,16 @@ export function SchedulesView({
   const [creating, setCreating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ScheduleView | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [isMobile, setIsMobile] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const media = window.matchMedia("(max-width: 767px)");
+    const update = () => setIsMobile(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
 
   useEffect(() => {
     if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("new")) {
@@ -137,6 +147,78 @@ export function SchedulesView({
         <div className="mt-6 rounded-l border-[.5px] border-line-subtle bg-surface-elevated p-10 text-center shadow-card">
           <p className="text-body-strong text-ink-primary">还没有定时任务</p>
           <p className="mt-1 text-small text-ink-secondary">创建一个让团队自动开工。</p>
+        </div>
+      ) : isMobile ? (
+        <div className="mt-4 space-y-2" data-testid="schedule-cards">
+          {initial.map((schedule) => (
+            <article
+              key={schedule.id}
+              className="rounded-l border-[.5px] border-line-subtle bg-surface-elevated p-3 shadow-card"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="truncate text-body-strong text-ink-primary">{schedule.name}</p>
+                  <p className="truncate text-caption text-ink-tertiary">{schedule.inputText}</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={schedule.enabled}
+                  aria-label={`${schedule.enabled ? "关闭" : "开启"}「${schedule.name}」`}
+                  onClick={() => void toggle(schedule)}
+                  disabled={busyId === schedule.id}
+                  className={`mt-1 inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors duration-120 ${
+                    schedule.enabled ? "bg-brand" : "bg-line-strong"
+                  }`}
+                >
+                  <span
+                    className={`h-4 w-4 rounded-full bg-white shadow-card transition-transform duration-120 ${
+                      schedule.enabled ? "translate-x-4" : ""
+                    }`}
+                  />
+                </button>
+              </div>
+              <p className="mt-2 text-caption text-ink-secondary">
+                {schedule.projectName ?? "无项目"} ·{" "}
+                {schedule.mode === "decompose" ? "Macro 拆解" : "直接执行"} ·{" "}
+                {describeFrequency(schedule)} · 下次 {formatNext(schedule.nextRunAt)}
+              </p>
+              <div className="mt-2 flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => void runNow(schedule)}
+                  disabled={busyId === schedule.id}
+                  className="h-8 rounded-m bg-surface-secondary px-2.5 text-caption font-medium text-ink-primary disabled:opacity-50"
+                >
+                  立即执行
+                </button>
+                <details className="relative">
+                  <summary
+                    aria-label={`操作「${schedule.name}」`}
+                    className="inline-flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-m text-ink-secondary hover:bg-hover [&::-webkit-details-marker]:hidden"
+                  >
+                    ⋯
+                  </summary>
+                  <div className="absolute right-0 top-full z-50 mt-1 w-36 rounded-l bg-surface-elevated p-1 shadow-pop">
+                    <button
+                      type="button"
+                      onClick={() => setEditing(schedule)}
+                      className="flex h-8 w-full items-center rounded-m px-2.5 text-small text-ink-primary hover:bg-hover"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(schedule)}
+                      className="flex h-8 w-full items-center rounded-m px-2.5 text-small text-danger hover:bg-hover"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </details>
+              </div>
+            </article>
+          ))}
         </div>
       ) : (
         <div className="mt-5 overflow-x-auto rounded-l border-[.5px] border-line-subtle bg-surface-elevated shadow-card">

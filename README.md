@@ -1,6 +1,6 @@
 # Atoms Demo
 
-Atoms 风格的多 Agent 协作工作台 Demo。按 `atoms-mvp-demo-plan-v3.0.md` 完成 **D1–D5**，并做了 **D6 的部分视觉/可访问性走查**；工作区可运行。
+Atoms 风格的多 Agent 协作工作台 Demo。按 `atoms-mvp-demo-plan-v3.0.md` 完成 **D1–D6**（D6 含响应式、键盘与截图回归）；工作区可运行。
 
 ## 技术栈
 
@@ -65,15 +65,19 @@ npm run dev            # http://localhost:3000
 - 定时任务：直接执行 / Macro 拆解、项目作用域、目录预检、到期触发（30s 单进程调度）、立即执行、启停、编辑、删除、最近 20 次执行。
 - AC-F34–F47 覆盖（`cron` 仅存储，不自动排期，见偏差）。
 
-### D6 视觉与可访问性（部分）
+### D6 视觉与可访问性
 
-- 焦点环、Modal 焦点陷阱与 Esc、`prefers-reduced-motion`、375/768/1024/1440 无横向页面溢出、Toast/错误 `role`。
-- **未完成**：<768 侧栏抽屉与移动端表格卡片化、下拉菜单 ↑↓ 键盘导航、自动化截图回归。
+- 焦点环、Modal 焦点陷阱与 Esc、`prefers-reduced-motion`、Toast/错误 `role`。
+- <768：侧栏抽屉（遮罩、汉堡按钮、导航后自动关闭）、定时任务表格转卡片、`+` 菜单转底部 Sheet、最近任务图标入口、输入框安全区与气泡/卡片间距。
+- 下拉菜单 ↑↓/Home/End/Esc 键盘导航（项目菜单、输入区菜单）。
+- 1440/1024/768/375 无页面级横向溢出；`npm run visual:check` 对首页/项目/任务/定时任务做截图哈希回归。
 
 ## 验收与验证
 
-- `npm test`：15 个文件 / **123 个测试通过**。
+- `npm test`：17 个文件 / **127 个测试通过**。
 - `npm run typecheck`：0；`npm run build`：0，无警告。
+- `npm run smoke`（真实服务）：项目→任务→Run→6 个产出→README→定时任务立即执行，全部通过。
+- `npm run visual:check`：7 个视图（首页/项目/任务/定时任务 × 1440/375）哈希一致。
 - 真实运行 E2E（Chrome 无头 + Next 生产构建）：
   - D1/D2：项目创建、改名、重绑、目录异常横幅与恢复、删除留存。
   - D3：发送 → 计划卡/流式输出 → 完成；停止 → cancelled；`[fail:michael]` → failed + 重试；消息分页。

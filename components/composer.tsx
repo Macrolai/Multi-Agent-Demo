@@ -64,6 +64,14 @@ export function Composer({
 
   useEffect(() => {
     if (!menuOpen) return;
+    const timer = window.setTimeout(() => {
+      menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
     function onPointerDown(event: MouseEvent) {
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
     }
@@ -83,6 +91,27 @@ export function Composer({
     setContextRefs([]);
     setUploading(0);
   }, [conversationId]);
+
+  function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    if (items.length === 0) return;
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(index + 1) % items.length].focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length].focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    } else if (event.key === "Escape") {
+      setMenuOpen(false);
+    }
+  }
 
   const canSend = text.trim().length > 0 && !disabled && !sending && uploading === 0;
 
@@ -225,7 +254,7 @@ export function Composer({
         />
 
         {attachments.length > 0 || contextRefs.length > 0 ? (
-          <div className="mt-1 flex flex-wrap gap-1.5">
+          <div className="mt-1 flex flex-nowrap gap-1.5 overflow-x-auto md:flex-wrap">
             {attachments.map((attachment) => (
               <span
                 key={attachment.id}
@@ -294,7 +323,8 @@ export function Composer({
               <div
                 role="menu"
                 aria-label="添加附件或上下文"
-                className="absolute bottom-10 left-0 z-50 w-60 rounded-l bg-surface-elevated p-1 shadow-pop"
+                onKeyDown={handleMenuKeyDown}
+                className="absolute bottom-10 left-0 z-50 w-60 rounded-l bg-surface-elevated p-1 shadow-pop max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-[60] max-md:w-full max-md:rounded-b-none max-md:rounded-t-xl max-md:p-2 max-md:animate-enter"
               >
                 <MenuButton
                   onClick={() => {

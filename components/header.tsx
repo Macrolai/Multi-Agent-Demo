@@ -5,6 +5,7 @@ import type { ProjectSummary } from "@/lib/projects";
 import { middleEllipsis, relativeTime } from "@/lib/format";
 import { FolderStatusBadge } from "@/components/folder-status-badge";
 import { ArtifactButton } from "@/components/artifact-button";
+import { MobileMenuButton } from "@/components/app-shell";
 import { FolderIcon } from "@/components/icons";
 
 export function AppHeader({
@@ -17,7 +18,8 @@ export function AppHeader({
   currentId?: string | null;
 }) {
   return (
-    <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center justify-between gap-4 border-b-[.5px] border-line-subtle bg-surface-base/95 px-4 backdrop-blur md:px-6">
+    <header className="sticky top-0 z-10 flex h-[52px] shrink-0 items-center justify-between gap-2 border-b-[.5px] border-line-subtle bg-surface-base/95 px-3 backdrop-blur md:h-14 md:gap-4 md:px-6">
+      <MobileMenuButton />
       <div className="flex min-w-0 flex-1 items-center gap-2">{left}</div>
       <RecentTasks conversations={recent} currentId={currentId} />
     </header>
@@ -88,9 +90,13 @@ function RecentTasks({
   const current = conversations.find((item) => item.id === currentId) ?? null;
 
   return (
-    <details className="group/recent relative hidden shrink-0 md:block">
+    <details className="group/recent relative shrink-0">
       <summary className="flex h-8 max-w-[280px] cursor-pointer list-none items-center gap-1.5 rounded-m px-2 text-small font-medium text-ink-primary transition-colors duration-120 hover:bg-hover [&::-webkit-details-marker]:hidden">
-        <span className="truncate">{current?.title ?? "最近任务"}</span>
+        <span className="hidden truncate md:inline">{current?.title ?? "最近任务"}</span>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden className="md:hidden">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 4.8V8l2.2 1.3" />
+        </svg>
         <svg
           aria-hidden
           width="12"
@@ -105,7 +111,7 @@ function RecentTasks({
           <path d="m3.5 6 4.5 4.5L12.5 6" />
         </svg>
       </summary>
-      <div className="absolute right-0 top-full z-50 mt-1 max-h-[360px] w-[320px] overflow-y-auto rounded-l bg-surface-elevated p-1 shadow-pop">
+      <div className="absolute right-0 top-full z-50 mt-1 max-h-[360px] w-[320px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-l bg-surface-elevated p-1 shadow-pop">
         {conversations.map((item) => {
           const active = item.id === currentId;
           return (

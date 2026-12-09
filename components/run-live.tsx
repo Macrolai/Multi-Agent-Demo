@@ -279,7 +279,7 @@ export function RunLive({
         </button>
 
         {showTimeline ? (
-          <div className="space-y-1 px-3 py-2">
+          <div className="max-h-[240px] space-y-1 overflow-y-auto px-3 py-2 md:max-h-none">
             {timeline.length > visibleTimeline ? (
               <button
                 type="button"
@@ -381,7 +381,7 @@ export function RunLive({
                 {output.live ? "正在输出" : "已完成"}
               </span>
             </p>
-            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3.5 py-3 shadow-card">
+            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3 py-3 shadow-card md:px-3.5">
               <Markdown text={output.text} />
               {output.live ? (
                 <span className="ml-0.5 inline-block h-4 w-1 animate-pulse bg-brand align-text-bottom" />
@@ -407,7 +407,7 @@ export function RunLive({
                 {status === "failed" ? "失败汇总" : status === "cancelled" ? "停止汇总" : "执行汇总"}
               </span>
             </p>
-            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3.5 py-3 shadow-card">
+            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3 py-3 shadow-card md:px-3.5">
               <Markdown text={summary} />
             </div>
           </div>

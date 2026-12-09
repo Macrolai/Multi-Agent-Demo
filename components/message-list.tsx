@@ -28,7 +28,7 @@ function MessageRow({
     return (
       <div className="flex justify-end animate-message">
         <div
-          className="max-w-[72%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] bg-surface-tertiary px-3.5 py-2.5 text-body text-ink-primary"
+          className="max-w-[88%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] bg-surface-tertiary px-3.5 py-2.5 text-body text-ink-primary md:max-w-[72%]"
           title={new Date(message.createdAt).toLocaleString("zh-CN")}
         >
           {message.contentMd}
@@ -83,7 +83,7 @@ function MessageRow({
           {role.name}
           <span className="ml-2 font-normal text-caption text-ink-secondary">{role.purpose}</span>
         </p>
-        <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3.5 py-3 shadow-card">
+        <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3 py-3 shadow-card md:px-3.5">
           <Markdown text={message.contentMd} />
           {artifact ? <ArtifactStatusLine artifact={artifact} /> : null}
         </div>

@@ -11,7 +11,10 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "seed": "tsx scripts/seed.ts",
-    "demo:reset": "tsx scripts/reset.ts"
+    "demo:reset": "tsx scripts/reset.ts",
+    "visual:check": "node scripts/visual-check.mjs",
+    "smoke": "node scripts/smoke-e2e.mjs",
+    "visual:update": "node scripts/visual-check.mjs --update"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

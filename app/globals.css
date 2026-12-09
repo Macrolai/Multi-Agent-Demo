@@ -118,3 +118,26 @@
     scroll-behavior: auto !important;
   }
 }
+
+@media (max-width: 767px) {
+  aside[data-mobile-open="true"] .nav-label {
+    display: inline;
+  }
+
+  aside[data-mobile-open="true"] .nav-label-block {
+    display: block;
+  }
+
+  aside[data-mobile-open="true"] .row-chevron {
+    display: inline-flex;
+  }
+
+  aside[data-mobile-open="true"] .row-actions {
+    display: flex;
+    opacity: 1;
+  }
+
+  aside[data-mobile-open="true"] .md-only-action {
+    display: inline-flex;
+  }
+}

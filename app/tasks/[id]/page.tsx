@@ -116,7 +116,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
               ) : null
             }
           />
-          <div className="shrink-0 border-t-[.5px] border-line-subtle bg-surface-base px-4 py-3 md:px-6">
+          <div className="shrink-0 border-t-[.5px] border-line-subtle bg-surface-base px-4 pt-3 pb-[max(12px,env(safe-area-inset-bottom))] md:px-6 md:pb-3">
             <div className="mx-auto w-full max-w-[740px] space-y-2">
               {failedArtifacts > 0 && project ? (
                 <ArtifactFailureBar projectId={project.id} count={failedArtifacts} />

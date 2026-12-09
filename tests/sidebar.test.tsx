@@ -154,6 +154,23 @@ describe("project actions", () => {
     }
   });
 
+  it("supports arrow-key navigation inside the project menu", async () => {
+    const user = userEvent.setup();
+    render(<Sidebar projects={[BASE_PROJECT]} />);
+
+    await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
+    const edit = screen.getByRole("menuitem", { name: "编辑项目" });
+    await waitFor(() => expect(edit).toHaveFocus());
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitem", { name: "重新绑定文件夹" })).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(edit).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("menu", { name: "项目操作「官网改版」" })).not.toBeInTheDocument(),
+    );
+  });
+
   it("edits the project name and refreshes the sidebar", async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn().mockResolvedValue(

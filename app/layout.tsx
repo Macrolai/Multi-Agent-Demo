@@ -2,7 +2,8 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
 import "@/app/globals.css";
-import { Sidebar, type SidebarProject } from "@/components/sidebar";
+import { AppShell } from "@/components/app-shell";
+import type { SidebarProject } from "@/components/sidebar";
 import { Toaster } from "@/components/toast";
 import { listConversations } from "@/lib/conversations";
 import { getDb } from "@/lib/db";
@@ -49,10 +50,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="zh-CN" className={`${sans.variable} ${mono.variable}`}>
       <body>
-        <div className="flex min-h-dvh bg-surface-base">
-          <Sidebar projects={sidebarProjects} />
-          <main className="flex min-w-0 flex-1 flex-col">{children}</main>
-        </div>
+        <AppShell projects={sidebarProjects}>{children}</AppShell>
         <Toaster />
       </body>
     </html>

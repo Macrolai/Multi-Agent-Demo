@@ -35,7 +35,15 @@ export interface SidebarProject extends ProjectSummary {
   tasks: SidebarTask[];
 }
 
-export function Sidebar({ projects }: { projects: SidebarProject[] }) {
+export function Sidebar({
+  projects,
+  mobileOpen = false,
+  onMobileClose = () => {},
+}: {
+  projects: SidebarProject[];
+  mobileOpen?: boolean;
+  onMobileClose?: () => void;
+}) {
   const pathname = usePathname();
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
@@ -60,6 +68,10 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
       });
     }
   }, [pathname]);
+
+  useEffect(() => {
+    if (mobileOpen && collapsed) setCollapsed(false);
+  }, [mobileOpen, collapsed]);
 
   useEffect(() => {
     const match = pathname.match(/^\/tasks\/([^/]+)/);
@@ -88,6 +100,16 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
       cancelled = true;
     };
   }, [pathname]);
+
+  useEffect(() => {
+    if (!menuFor) return;
+    const timer = window.setTimeout(() => {
+      document
+        .querySelector<HTMLElement>('[data-project-menu="open"] [role="menuitem"]')
+        ?.focus();
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [menuFor]);
 
   useEffect(() => {
     if (!menuFor) return;
@@ -138,6 +160,25 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
     }
   }
 
+  function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    if (items.length === 0) return;
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(index + 1) % items.length].focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length].focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0].focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    }
+  }
+
   async function openInFileManager(project: SidebarProject) {
     setMenuFor(null);
     try {
@@ -170,10 +211,15 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
 
   return (
     <aside
-      className={`sticky top-0 flex h-dvh shrink-0 flex-col border-r-[.5px] border-line-subtle bg-surface-secondary transition-[width] duration-180 ease-sidebar ${
-        collapsed ? "w-16" : "w-16 md:w-60"
+      className={`flex h-dvh shrink-0 flex-col border-r-[.5px] border-line-subtle bg-surface-secondary transition-[width] duration-180 ease-sidebar ${
+        collapsed ? "md:w-16" : "md:w-60"
+      } ${
+        mobileOpen
+          ? "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:flex max-md:w-60"
+          : "hidden md:flex md:sticky md:top-0"
       }`}
       data-collapsed={collapsed ? "true" : "false"}
+      data-mobile-open={mobileOpen ? "true" : "false"}
     >
       <div className="flex h-14 items-center justify-between px-3">
         <Link href="/" className="flex min-w-0 items-center gap-2 rounded-m">
@@ -181,7 +227,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
             <SparkIcon size={12} />
           </span>
           {!collapsed ? (
-            <span className="hidden truncate text-h3 font-semibold text-ink-primary md:inline">
+            <span className="nav-label hidden truncate text-h3 font-semibold text-ink-primary md:inline">
               Atoms
             </span>
           ) : null}
@@ -211,13 +257,13 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
             {!collapsed ? (
               <h2
                 id="sidebar-projects-heading"
-                className="hidden text-micro uppercase tracking-[0.04em] text-ink-tertiary md:block"
+                className="nav-label-block hidden text-micro uppercase tracking-[0.04em] text-ink-tertiary md:block"
               >
                 项目
               </h2>
             ) : null}
             {!collapsed ? (
-              <span className="hidden md:inline-flex">
+              <span className="md-only-action hidden md:inline-flex">
                 <IconButton
                   label="新建项目"
                   size="sm"
@@ -231,7 +277,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
 
           {projects.length === 0 ? (
             !collapsed ? (
-              <p className="hidden px-2.5 py-1 text-caption text-ink-tertiary md:block">
+              <p className="nav-label-block hidden px-2.5 py-1 text-caption text-ink-tertiary md:block">
                 还没有项目
               </p>
             ) : null
@@ -260,7 +306,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                           aria-label={isExpanded ? `收起「${project.name}」任务` : `展开「${project.name}」任务`}
                           aria-expanded={isExpanded}
                           onClick={() => toggleProject(project.id)}
-                          className="ml-0.5 hidden h-5 w-5 shrink-0 items-center justify-center rounded-xs text-ink-tertiary transition-transform duration-160 hover:text-ink-primary md:inline-flex"
+                          className="row-chevron ml-0.5 hidden h-5 w-5 shrink-0 items-center justify-center rounded-xs text-ink-tertiary transition-transform duration-160 hover:text-ink-primary md:inline-flex"
                         >
                           <ChevronRightIcon
                             size={12}
@@ -284,14 +330,14 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                           />
                         </span>
                         {!collapsed ? (
-                          <span className="hidden min-w-0 truncate text-small font-medium text-ink-primary md:inline">
+                          <span className="nav-label hidden min-w-0 truncate text-small font-medium text-ink-primary md:inline">
                             {project.name}
                           </span>
                         ) : null}
                       </Link>
 
                       {!collapsed ? (
-                        <span className="hidden items-center gap-0.5 opacity-0 transition-opacity duration-120 group-hover/row:opacity-100 group-focus-within/row:opacity-100 md:flex">
+                        <span className="row-actions hidden items-center gap-0.5 opacity-0 transition-opacity duration-120 group-hover/row:opacity-100 group-focus-within/row:opacity-100 md:flex">
                           <IconButton
                             label={
                               folderOk
@@ -322,6 +368,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                         <div
                           role="menu"
                           aria-label={`项目操作「${project.name}」`}
+                          onKeyDown={handleMenuKeyDown}
                           className="absolute right-1 top-7 z-50 w-56 rounded-l bg-surface-elevated p-1 shadow-pop animate-enter"
                         >
                           <MenuItem
@@ -359,7 +406,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                     {isExpanded && !collapsed ? (
                       <ul className="ml-5 border-l-[.5px] border-line-subtle pl-1 md:block">
                         {project.tasks.length === 0 ? (
-                          <li className="hidden px-2 py-1 text-caption text-ink-tertiary md:block">
+                          <li className="nav-label-block hidden px-2 py-1 text-caption text-ink-tertiary md:block">
                             还没有任务
                           </li>
                         ) : (
@@ -521,7 +568,7 @@ function NavLink({
         {icon}
       </span>
       {!collapsed ? (
-        <span className="hidden truncate md:inline">{label}</span>
+        <span className="nav-label hidden truncate md:inline">{label}</span>
       ) : null}
     </Link>
   );

@@ -69,6 +69,24 @@ describe("schedules view", () => {
     );
   });
 
+  it("renders cards on small viewports", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        matches: true,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    });
+    render(<SchedulesView initial={[SCHEDULE]} projects={[]} />);
+
+    const cards = screen.getByTestId("schedule-cards");
+    expect(cards).toHaveTextContent("每日需求梳理");
+    expect(cards).toHaveTextContent("立即执行");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
   it("creates a schedule from the dialog", async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn().mockResolvedValue(response({ data: { ...SCHEDULE, id: "sch_new" } }));
