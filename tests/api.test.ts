@@ -12,13 +12,27 @@ import { GET as folderStatus } from "@/app/api/projects/[id]/folder/status/route
 import { POST as rebindProjectRoute } from "@/app/api/projects/[id]/folder/rebind/route";
 import { GET as projectConversations } from "@/app/api/projects/[id]/conversations/route";
 import { POST as openFolderRoute } from "@/app/api/runtime/folders/open/route";
+import {
+  DELETE as deleteConversationRoute,
+  GET as getConversationRoute,
+  PATCH as patchConversation,
+} from "@/app/api/conversations/[id]/route";
 import { POST as validateFolder } from "@/app/api/runtime/folders/validate/route";
 import { GET as listConversationsRoute, POST as postConversation } from "@/app/api/conversations/route";
 import {
   GET as listMessagesRoute,
   POST as postMessage,
 } from "@/app/api/conversations/[id]/messages/route";
-import { resetDbForTests } from "@/lib/db";
+import { getDb, resetDbForTests } from "@/lib/db";
+import { executeRun } from "@/lib/runs";
+import { GET as getRunRoute } from "@/app/api/runs/[id]/route";
+import { GET as eventsRoute } from "@/app/api/runs/[id]/events/route";
+import { POST as stopRoute } from "@/app/api/runs/[id]/stop/route";
+import { POST as retryRoute } from "@/app/api/runs/[id]/retry/route";
+import { GET as listArtifactsRoute } from "@/app/api/projects/[id]/artifacts/route";
+import { GET as getArtifactRoute } from "@/app/api/artifacts/[id]/route";
+import { POST as retryArtifactRoute } from "@/app/api/artifacts/[id]/retry/route";
+import { POST as retryFailedRoute } from "@/app/api/projects/[id]/artifacts/retry-failed/route";
 import { MARKER_FILE } from "@/lib/folders";
 import { cleanupTempRoots, makeTempRoot } from "./helpers";
 
@@ -137,7 +151,7 @@ describe("conversations API", () => {
       new Request(`http://localhost/api/conversations/${conversation.id}/messages`),
       { params: Promise.resolve({ id: conversation.id }) },
     );
-    expect((await listed.json()).data).toHaveLength(1);
+    expect((await listed.json()).data.items).toHaveLength(1);
 
     const recent = await listConversationsRoute(
       new Request("http://localhost/api/conversations?limit=20"),
@@ -330,5 +344,215 @@ describe("folder unavailable guard API", () => {
     );
     expect(taskResponse.status).toBe(409);
     expect((await taskResponse.json()).error.code).toBe("folder_unavailable");
+  });
+});
+
+describe("runs API", () => {
+  const LONG_INPUT = "帮我做一份登录页改版方案，覆盖桌面端与移动端，并补充错误状态与可访问性说明";
+
+  async function createConversationViaApi(projectName: string, folderName: string) {
+    const folder = path.join(workspace, folderName);
+    fs.mkdirSync(folder, { recursive: true });
+    const created = await postProject(
+      jsonRequest("http://localhost/api/projects", "POST", {
+        name: projectName,
+        folder_path: folder,
+      }),
+    );
+    const project = (await created.json()).data;
+    const conversation = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { project_id: project.id }),
+    );
+    return (await conversation.json()).data as { id: string; projectId: string };
+  }
+
+  it("creates a run on send, exposes detail and replays SSE events", async () => {
+    const conversation = await createConversationViaApi("执行 API 项目", "runs-api");
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: LONG_INPUT,
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(sent.status).toBe(201);
+    const payload = await sent.json();
+    const runId = payload.data.run_id as string;
+    expect(runId).toMatch(/^run_/);
+
+    const detail = await getRunRoute(new Request(`http://localhost/api/runs/${runId}`), {
+      params: Promise.resolve({ id: runId }),
+    });
+    const detailPayload = await detail.json();
+    expect(detailPayload.data.status).toBe("queued");
+
+    await executeRun(getDb(), runId, { chunkDelayMs: 0 });
+
+    const done = await getRunRoute(new Request(`http://localhost/api/runs/${runId}`), {
+      params: Promise.resolve({ id: runId }),
+    });
+    const donePayload = await done.json();
+    expect(donePayload.data.status).toBe("done");
+    expect(donePayload.data.tasks).toHaveLength(4);
+
+    const stream = await eventsRoute(
+      new Request(`http://localhost/api/runs/${runId}/events?after_seq=0`),
+      { params: Promise.resolve({ id: runId }) },
+    );
+    const body = await stream.text();
+    expect(body).toContain('"type":"run.started"');
+    expect(body).toContain('"type":"plan.created"');
+    expect(body).toContain('"type":"run.completed"');
+
+    const messages = await listMessagesRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}/messages?limit=10`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect((await messages.json()).data.items).toHaveLength(6);
+  });
+
+  it("stops a queued run and retries with the original input", async () => {
+    const conversation = await createConversationViaApi("停止 API 项目", "runs-stop");
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: LONG_INPUT,
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const runId = (await sent.json()).data.run_id as string;
+
+    const stopped = await stopRoute(
+      new Request(`http://localhost/api/runs/${runId}/stop`, { method: "POST" }),
+      { params: Promise.resolve({ id: runId }) },
+    );
+    const stoppedPayload = await stopped.json();
+    expect(stoppedPayload.data.run.cancelRequested).toBe(true);
+
+    const retried = await retryRoute(
+      new Request(`http://localhost/api/runs/${runId}/retry`, { method: "POST" }),
+      { params: Promise.resolve({ id: runId }) },
+    );
+    expect(retried.status).toBe(201);
+    const retriedPayload = await retried.json();
+    expect(retriedPayload.data.run.id).not.toBe(runId);
+    expect(retriedPayload.data.run.userInput).toBe(LONG_INPUT);
+    expect(retriedPayload.data.run.status).toBe("queued");
+  });
+
+  it("paginates messages through the API", async () => {
+    const conversation = await createConversationViaApi("分页 API 项目", "runs-page");
+    for (let index = 1; index <= 12; index += 1) {
+      await postMessage(
+        jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+          content: `第 ${index} 条消息`,
+        }),
+        { params: Promise.resolve({ id: conversation.id }) },
+      );
+    }
+
+    const response = await listMessagesRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}/messages?limit=10`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const payload = await response.json();
+    expect(payload.data.items).toHaveLength(10);
+    expect(payload.data.has_more).toBe(true);
+    expect(payload.data.total_before).toBe(2);
+    expect(payload.data.items[0].contentMd).toBe("第 3 条消息");
+    expect(payload.data.items.at(-1).contentMd).toBe("第 12 条消息");
+  });
+});
+
+describe("conversation immutability and deletion API", () => {
+  it("rejects changing project_id, allows title edits and deletes the task", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+
+    const immutable = await patchConversation(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}`, "PATCH", {
+        project_id: "prj_other",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(immutable.status).toBe(400);
+    expect((await immutable.json()).error.code).toBe("immutable_field");
+
+    const renamed = await patchConversation(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}`, "PATCH", {
+        title: "新的标题",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(renamed.status).toBe(200);
+    expect((await renamed.json()).data.title).toBe("新的标题");
+
+    const deleted = await deleteConversationRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}`, { method: "DELETE" }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(deleted.status).toBe(200);
+    const detail = await getConversationRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(detail.status).toBe(404);
+  });
+});
+
+describe("artifacts API", () => {
+  it("lists project artifacts, returns detail and retries a written artifact", async () => {
+    const folder = path.join(workspace, "artifacts-api");
+    fs.mkdirSync(folder, { recursive: true });
+    const created = await postProject(
+      jsonRequest("http://localhost/api/projects", "POST", {
+        name: "产出 API 项目",
+        folder_path: folder,
+      }),
+    );
+    const project = (await created.json()).data;
+    const conversationResponse = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { project_id: project.id }),
+    );
+    const conversation = (await conversationResponse.json()).data;
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "帮我做一份登录页改版方案，覆盖桌面端与移动端，并补充错误状态与可访问性说明",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const runId = (await sent.json()).data.run_id as string;
+    await executeRun(getDb(), runId, { chunkDelayMs: 0 });
+
+    const list = await listArtifactsRoute(
+      new Request(`http://localhost/api/projects/${project.id}/artifacts`),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    const artifacts = (await list.json()).data as { id: string; status: string }[];
+    expect(artifacts).toHaveLength(6);
+    expect(artifacts.every((artifact) => artifact.status === "written")).toBe(true);
+
+    const detail = await getArtifactRoute(
+      new Request(`http://localhost/api/artifacts/${artifacts[0].id}`),
+      { params: Promise.resolve({ id: artifacts[0].id }) },
+    );
+    const artifact = (await detail.json()).data;
+    expect(artifact.contentMd.length).toBeGreaterThan(0);
+    expect(artifact.relativePath).toContain("runs/");
+
+    const retried = await retryArtifactRoute(
+      new Request(`http://localhost/api/artifacts/${artifacts[0].id}/retry`, { method: "POST" }),
+      { params: Promise.resolve({ id: artifacts[0].id }) },
+    );
+    expect(retried.status).toBe(200);
+    expect((await retried.json()).data.status).toBe("written");
+
+    const retryAll = await retryFailedRoute(
+      new Request(`http://localhost/api/projects/${project.id}/artifacts/retry-failed`, {
+        method: "POST",
+      }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect((await retryAll.json()).data.retried).toBe(0);
   });
 });

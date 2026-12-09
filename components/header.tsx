@@ -4,6 +4,7 @@ import type { ConversationSummary } from "@/lib/conversations";
 import type { ProjectSummary } from "@/lib/projects";
 import { middleEllipsis, relativeTime } from "@/lib/format";
 import { FolderStatusBadge } from "@/components/folder-status-badge";
+import { ArtifactButton } from "@/components/artifact-button";
 import { FolderIcon } from "@/components/icons";
 
 export function AppHeader({
@@ -35,6 +36,7 @@ export function ProjectHeaderLeft({ project }: { project: ProjectSummary }) {
         {middleEllipsis(project.folderPath)}
       </span>
       <FolderStatusBadge projectId={project.id} status={project.folderStatus} />
+      <ArtifactButton project={project} />
     </>
   );
 }
@@ -64,6 +66,7 @@ export function TaskHeaderLeft({
             {middleEllipsis(project.folderPath)}
           </span>
           <FolderStatusBadge projectId={project.id} status={project.folderStatus} />
+          <ArtifactButton project={project} />
         </>
       ) : (
         <span className="rounded-full bg-surface-tertiary px-2 py-0.5 text-caption text-ink-secondary">

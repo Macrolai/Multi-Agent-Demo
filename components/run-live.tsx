@@ -1,0 +1,443 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { AGENTS, type AgentKey } from "@/lib/agents";
+import { Markdown } from "@/components/markdown";
+
+type LiveEventType =
+  | "run.started"
+  | "plan.created"
+  | "agent.started"
+  | "agent.delta"
+  | "agent.message"
+  | "task.completed"
+  | "task.failed"
+  | "task.skipped"
+  | "run.summarizing"
+  | "run.completed"
+  | "run.failed"
+  | "run.cancelled"
+  | string;
+
+interface LiveEvent {
+  seq: number;
+  type: LiveEventType;
+  agentKey: string | null;
+  taskId: string | null;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+interface PlanTask {
+  id: string;
+  title: string;
+  assigneeKey: Exclude<AgentKey, "macro">;
+  status: string;
+}
+
+const TERMINAL = new Set(["run.completed", "run.failed", "run.cancelled"]);
+
+function agentName(key: string | null): string {
+  return key && key in AGENTS ? AGENTS[key as AgentKey].name : "Macro";
+}
+
+function agentColor(key: string | null): string {
+  return key && key in AGENTS ? AGENTS[key as AgentKey].color : AGENTS.macro.color;
+}
+
+function formatTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+function eventDescription(event: LiveEvent): string {
+  const payload = event.payload;
+  switch (event.type) {
+    case "run.started":
+      return "收到目标，开始拆解";
+    case "plan.created":
+      return String(payload.title ?? "完成拆解");
+    case "agent.started":
+      return `开始：${String(payload.title ?? "任务")}`;
+    case "agent.message":
+      return "输出完成";
+    case "task.completed":
+      return `完成：${String(payload.title ?? "任务")}`;
+    case "task.failed":
+      return `失败：${String(payload.message ?? "未知错误")}`;
+    case "task.skipped":
+      return `已跳过：${String(payload.reason ?? "")}`;
+    case "run.summarizing":
+      return "正在汇总结果";
+    case "run.completed":
+      return "执行完成";
+    case "run.failed":
+      return "执行失败";
+    case "run.cancelled":
+      return "执行已停止";
+    case "artifact.written":
+      return "产出已保存";
+    case "artifact.failed":
+      return "产出保存失败";
+    default:
+      return event.type;
+  }
+}
+
+export function RunLive({
+  runId,
+  initialStatus,
+}: {
+  runId: string;
+  initialStatus: string;
+  conversationId: string;
+}) {
+  const router = useRouter();
+  const [events, setEvents] = useState<LiveEvent[]>([]);
+  const [connection, setConnection] = useState<"connecting" | "live" | "reconnecting">(
+    "connecting",
+  );
+  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const [visibleTimeline, setVisibleTimeline] = useState(50);
+  const [stopping, setStopping] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  const finishedRef = useRef(false);
+  const refreshTimerRef = useRef<number | null>(null);
+  const lastSeqRef = useRef(0);
+
+  useEffect(() => {
+    const source = new EventSource(`/api/runs/${runId}/events?after_seq=0`);
+    source.onopen = () => setConnection("live");
+    source.onmessage = (message) => {
+      const event = JSON.parse(message.data) as LiveEvent;
+      lastSeqRef.current = Math.max(lastSeqRef.current, event.seq);
+      setEvents((previous) => {
+        if (previous.some((item) => item.seq === event.seq)) return previous;
+        return [...previous, event].sort((a, b) => a.seq - b.seq);
+      });
+      if (TERMINAL.has(event.type) && !finishedRef.current) {
+        finishedRef.current = true;
+        setConnection("live");
+        source.close();
+        refreshTimerRef.current = window.setTimeout(() => router.refresh(), 600);
+      }
+    };
+    source.onerror = () => {
+      if (!finishedRef.current) setConnection("reconnecting");
+    };
+    return () => {
+      source.close();
+      if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
+    };
+  }, [runId, router]);
+
+  const hasTerminalEvent = events.some((event) => TERMINAL.has(event.type));
+  useEffect(() => {
+    if (hasTerminalEvent) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [hasTerminalEvent]);
+
+  const terminal = events.find((event) => TERMINAL.has(event.type));
+  const status = terminal
+    ? terminal.type === "run.completed"
+      ? "done"
+      : terminal.type === "run.failed"
+        ? "failed"
+        : "cancelled"
+    : initialStatus;
+  const running = status === "running" || status === "queued";
+
+  const planEvent = events.find((event) => event.type === "plan.created");
+  const planTasks = (planEvent?.payload.tasks as PlanTask[] | undefined) ?? [];
+  const taskStatus = new Map<string, string>();
+  for (const task of planTasks) taskStatus.set(task.id, "todo");
+  for (const event of events) {
+    if (!event.taskId) continue;
+    if (event.type === "agent.started") taskStatus.set(event.taskId, "running");
+    if (event.type === "task.completed") taskStatus.set(event.taskId, "done");
+    if (event.type === "task.failed") taskStatus.set(event.taskId, "failed");
+    if (event.type === "task.skipped") taskStatus.set(event.taskId, "skipped");
+  }
+
+  const outputs: { agentKey: string; taskId: string | null; text: string; live: boolean }[] = [];
+  const deltas = new Map<string, { agentKey: string; text: string }>();
+  for (const event of events) {
+    if (event.type === "agent.delta") {
+      const key = event.taskId ?? event.agentKey ?? "macro";
+      const current = deltas.get(key) ?? { agentKey: event.agentKey ?? "macro", text: "" };
+      current.text += String(event.payload.text ?? "");
+      deltas.set(key, current);
+    }
+    if (event.type === "agent.message" && event.agentKey !== "macro") {
+      outputs.push({
+        agentKey: event.agentKey ?? "macro",
+        taskId: event.taskId,
+        text: String(event.payload.text ?? ""),
+        live: false,
+      });
+    }
+  }
+  if (running) {
+    for (const [key, delta] of deltas) {
+      if (!outputs.some((output) => (output.taskId ?? output.agentKey) === key)) {
+        outputs.push({ agentKey: delta.agentKey, taskId: key, text: delta.text, live: true });
+      }
+    }
+  }
+
+  const summary = (terminal?.payload.summary as string | undefined) ?? null;
+  const startedAt = events[0]?.createdAt ?? null;
+  const lastAt = events.at(-1)?.createdAt ?? startedAt;
+  const elapsed = startedAt
+    ? Math.max(
+        0,
+        Math.round(
+          (new Date(lastAt ?? startedAt).getTime() + (running ? now - new Date(lastAt ?? startedAt).getTime() : 0) - new Date(startedAt).getTime()) /
+            1000,
+        ),
+      )
+    : 0;
+
+  const timeline = events.filter((event) => event.type !== "agent.delta");
+  const collapsible = timeline.length > 6 || elapsed > 30;
+  const showTimeline = expanded ?? !collapsible;
+  const currentEvent = [...events].reverse().find((event) => event.type !== "agent.delta");
+  const currentText = currentEvent ? eventDescription(currentEvent) : "等待团队开始";
+  const steps = timeline.length;
+
+  async function stop() {
+    setStopping(true);
+    try {
+      await fetch(`/api/runs/${runId}/stop`, { method: "POST" });
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function retry() {
+    setRetrying(true);
+    try {
+      const response = await fetch(`/api/runs/${runId}/retry`, { method: "POST" });
+      if (response.ok) router.refresh();
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  const statusLabel =
+    status === "done"
+      ? "执行完成"
+      : status === "failed"
+        ? "执行失败"
+        : status === "cancelled"
+          ? "已停止"
+          : `执行中${connection === "reconnecting" ? " · 重连中" : ""}`;
+
+  const statusColor =
+    status === "failed"
+      ? "bg-danger"
+      : status === "cancelled"
+        ? "bg-ink-tertiary"
+        : status === "done"
+          ? "bg-success"
+          : "bg-brand animate-pulse";
+
+  return (
+    <div className="space-y-3" aria-live="polite">
+      <div className="overflow-hidden rounded-l border-[.5px] border-line-subtle bg-surface-elevated shadow-card">
+        <button
+          type="button"
+          aria-expanded={showTimeline}
+          onClick={() => setExpanded(!showTimeline)}
+          className="flex h-9 w-full items-center gap-2 bg-surface-secondary px-3 text-left text-caption text-ink-secondary transition-colors duration-120 hover:bg-hover"
+        >
+          <span className={`h-2 w-2 shrink-0 rounded-full ${statusColor}`} />
+          <span className="min-w-0 truncate">
+            {statusLabel} · {running ? currentText : `${planTasks.length} 个任务 · ${steps} 步`} · 已用{" "}
+            {elapsed}s
+          </span>
+          <svg
+            aria-hidden
+            width="14"
+            height="14"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinecap="round"
+            className={`ml-auto shrink-0 transition-transform duration-180 ${showTimeline ? "rotate-180" : ""}`}
+          >
+            <path d="m3.5 6 4.5 4.5L12.5 6" />
+          </svg>
+        </button>
+
+        {showTimeline ? (
+          <div className="space-y-1 px-3 py-2">
+            {timeline.length > visibleTimeline ? (
+              <button
+                type="button"
+                onClick={() => setVisibleTimeline((value) => value + 50)}
+                className="mb-1 text-caption text-brand-text hover:underline"
+              >
+                查看更早步骤（{timeline.length - visibleTimeline}）
+              </button>
+            ) : null}
+            {timeline.slice(-visibleTimeline).map((event) => (
+              <div
+                key={event.seq}
+                className="flex items-center gap-2 border-l border-line-subtle pl-2 text-caption"
+              >
+                <span className="w-14 shrink-0 font-mono text-ink-tertiary">
+                  {formatTime(event.createdAt)}
+                </span>
+                <span
+                  className="w-14 shrink-0 font-medium"
+                  style={{ color: agentColor(event.agentKey) }}
+                >
+                  {agentName(event.agentKey)}
+                </span>
+                <span className="min-w-0 truncate text-ink-secondary">
+                  {eventDescription(event)}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {planTasks.length > 0 ? (
+        <div className="rounded-l border-[.5px] border-brand-tint12 bg-surface-elevated p-3 shadow-card">
+          <p className="text-body-strong text-ink-primary">
+            {String(planEvent?.payload.title ?? `我把目标拆成 ${planTasks.length} 项`)}
+          </p>
+          <ul className="mt-1.5 space-y-0.5">
+            {planTasks.map((task, index) => {
+              const state = taskStatus.get(task.id) ?? "todo";
+              return (
+                <li key={task.id} className="flex h-8 items-center gap-2 text-small">
+                  <span className="w-5 shrink-0 font-mono text-caption text-ink-tertiary">
+                    {index + 1}
+                  </span>
+                  <span
+                    className={`min-w-0 flex-1 truncate ${
+                      state === "done" ? "text-ink-secondary line-through" : "text-ink-primary"
+                    }`}
+                  >
+                    {AGENTS[task.assigneeKey].name} · {task.title}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1 text-caption">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        state === "done"
+                          ? "bg-success"
+                          : state === "running"
+                            ? "bg-brand animate-pulse"
+                            : state === "failed"
+                              ? "bg-danger"
+                              : state === "skipped"
+                                ? "bg-ink-tertiary"
+                                : "bg-line-strong"
+                      }`}
+                    />
+                    <span className="text-ink-secondary">
+                      {state === "done"
+                        ? "完成"
+                        : state === "running"
+                          ? "进行中"
+                          : state === "failed"
+                            ? "失败"
+                            : state === "skipped"
+                              ? "已跳过"
+                              : "待开始"}
+                    </span>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+
+      {outputs.map((output, index) => (
+        <div key={`${output.taskId ?? output.agentKey}-${index}`} className="flex gap-2.5 animate-message">
+          <span
+            aria-hidden
+            className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white"
+            style={{ backgroundColor: agentColor(output.agentKey) }}
+          >
+            {agentName(output.agentKey).slice(0, 1)}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-small font-semibold text-ink-primary">
+              {agentName(output.agentKey)}
+              <span className="ml-2 font-normal text-caption text-ink-secondary">
+                {output.live ? "正在输出" : "已完成"}
+              </span>
+            </p>
+            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3.5 py-3 shadow-card">
+              <Markdown text={output.text} />
+              {output.live ? (
+                <span className="ml-0.5 inline-block h-4 w-1 animate-pulse bg-brand align-text-bottom" />
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ))}
+
+      {summary ? (
+        <div className="flex gap-2.5 animate-message">
+          <span
+            aria-hidden
+            className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white"
+            style={{ backgroundColor: AGENTS.macro.color }}
+          >
+            M
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-small font-semibold text-ink-primary">
+              Macro
+              <span className="ml-2 font-normal text-caption text-ink-secondary">
+                {status === "failed" ? "失败汇总" : status === "cancelled" ? "停止汇总" : "执行汇总"}
+              </span>
+            </p>
+            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3.5 py-3 shadow-card">
+              <Markdown text={summary} />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {running ? (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void stop()}
+            disabled={stopping}
+            className="h-8 rounded-m px-3 text-small text-ink-secondary shadow-rim transition-colors duration-120 hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+          >
+            {stopping ? "正在停止…" : "停止执行"}
+          </button>
+          <span className="text-caption text-ink-tertiary">
+            {connection === "reconnecting" ? "连接中断，正在补发事件…" : "停止后保留已完成任务"}
+          </span>
+        </div>
+      ) : status === "failed" ? (
+        <button
+          type="button"
+          onClick={() => void retry()}
+          disabled={retrying}
+          className="h-8 rounded-m bg-brand px-3 text-body-strong text-white transition-colors duration-120 hover:bg-brand-hover disabled:opacity-60"
+        >
+          {retrying ? "重试中…" : "重试"}
+        </button>
+      ) : null}
+    </div>
+  );
+}

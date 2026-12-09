@@ -1,0 +1,235 @@
+"use client";
+
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AGENTS, type AgentKey } from "@/lib/agents";
+import { Markdown } from "@/components/markdown";
+import type { MessageSummary } from "@/lib/conversations";
+import { ArtifactStatusLine, type ArtifactSummary } from "@/components/artifact-status-line";
+
+export interface MessagePage {
+  items: MessageSummary[];
+  hasMore: boolean;
+  totalBefore: number;
+}
+
+function roleOf(message: MessageSummary) {
+  const key = (message.senderKey ?? "macro") as AgentKey;
+  return AGENTS[key] ?? AGENTS.macro;
+}
+
+function MessageRow({
+  message,
+  artifact,
+}: {
+  message: MessageSummary;
+  artifact?: ArtifactSummary;
+}) {
+  if (message.senderType === "user") {
+    return (
+      <div className="flex justify-end animate-message">
+        <div
+          className="max-w-[72%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] bg-surface-tertiary px-3.5 py-2.5 text-body text-ink-primary"
+          title={new Date(message.createdAt).toLocaleString("zh-CN")}
+        >
+          {message.contentMd}
+        </div>
+      </div>
+    );
+  }
+
+  if (message.senderType === "system") {
+    return (
+      <p className="text-center text-caption text-ink-tertiary">{message.contentMd}</p>
+    );
+  }
+
+  const role = roleOf(message);
+  return (
+    <div className="flex gap-2.5 animate-message">
+      <span
+        aria-hidden
+        className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white"
+        style={{ backgroundColor: role.color }}
+      >
+        {role.name.slice(0, 1)}
+      </span>
+      <div className="min-w-0 flex-1">
+        <p
+          className="text-small font-semibold text-ink-primary"
+          title={new Date(message.createdAt).toLocaleString("zh-CN")}
+        >
+          {role.name}
+          <span className="ml-2 font-normal text-caption text-ink-secondary">{role.purpose}</span>
+        </p>
+        <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3.5 py-3 shadow-card">
+          <Markdown text={message.contentMd} />
+          {artifact ? <ArtifactStatusLine artifact={artifact} /> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface MessageListProps {
+  conversationId: string;
+  initial: MessagePage;
+  footer?: ReactNode;
+  artifacts?: ArtifactSummary[];
+}
+
+function artifactForMessage(
+  artifacts: ArtifactSummary[],
+  message: MessageSummary,
+): ArtifactSummary | undefined {
+  if (!message.runId || !message.senderKey) return undefined;
+  const candidates = artifacts
+    .filter((artifact) => artifact.runId === message.runId && artifact.agentKey === message.senderKey)
+    .sort((a, b) => a.seq - b.seq);
+  return candidates.at(-1);
+}
+
+export function MessageList({
+  conversationId,
+  initial,
+  footer,
+  artifacts = [],
+}: MessageListProps) {
+  const [items, setItems] = useState<MessageSummary[]>(initial.items);
+  const [hasMore, setHasMore] = useState(initial.hasMore);
+  const [totalBefore, setTotalBefore] = useState(initial.totalBefore);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [newBelow, setNewBelow] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const atBottomRef = useRef(true);
+  const firstRenderRef = useRef(true);
+  const prependingRef = useRef(false);
+  const initialIdsRef = useRef(initial.items.map((message) => message.id).join(","));
+
+  useEffect(() => {
+    function onScroll() {
+      const element = scrollRef.current;
+      if (!element) return;
+      atBottomRef.current =
+        element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+      if (atBottomRef.current) setNewBelow(false);
+    }
+    const element = scrollRef.current;
+    element?.addEventListener("scroll", onScroll);
+    return () => element?.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    const signature = initial.items.map((message) => message.id).join(",");
+    if (signature === initialIdsRef.current) return;
+    initialIdsRef.current = signature;
+    setItems((previous) => {
+      const existing = new Set(previous.map((message) => message.id));
+      const additions = initial.items.filter((message) => !existing.has(message.id));
+      return additions.length > 0 ? [...previous, ...additions] : previous;
+    });
+    setHasMore(initial.hasMore);
+    setTotalBefore(initial.totalBefore);
+  }, [initial]);
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    if (prependingRef.current) return;
+    if (firstRenderRef.current || atBottomRef.current) {
+      element.scrollTop = element.scrollHeight;
+      firstRenderRef.current = false;
+    } else {
+      setNewBelow(true);
+    }
+  }, [items.length]);
+
+  async function loadOlder() {
+    if (loadingOlder || items.length === 0) return;
+    setLoadingOlder(true);
+    prependingRef.current = true;
+    const element = scrollRef.current;
+    const beforeHeight = element?.scrollHeight ?? 0;
+    const beforeTop = element?.scrollTop ?? 0;
+    try {
+      const response = await fetch(
+        `/api/conversations/${conversationId}/messages?limit=10&before=${encodeURIComponent(items[0].id)}`,
+      );
+      const payload = await response.json();
+      if (!response.ok) return;
+      const page = payload.data as {
+        items: MessageSummary[];
+        has_more: boolean;
+        total_before: number;
+      };
+      setItems((previous) => [...page.items, ...previous]);
+      setHasMore(page.has_more);
+      setTotalBefore(page.total_before);
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (scrollRef.current) {
+            scrollRef.current.scrollTop =
+              scrollRef.current.scrollHeight - beforeHeight + beforeTop;
+          }
+          prependingRef.current = false;
+        });
+      });
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
+  function scrollToBottom() {
+    const element = scrollRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+    setNewBelow(false);
+  }
+
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex w-full max-w-[740px] flex-col gap-6 px-4 py-6 md:px-6">
+          {items.length === 0 ? (
+            <p className="py-8 text-center text-small text-ink-secondary">
+              还没有消息，描述一个目标开始吧。
+            </p>
+          ) : (
+            <div className="flex justify-center">
+              {hasMore ? (
+                <button
+                  type="button"
+                  onClick={() => void loadOlder()}
+                  disabled={loadingOlder}
+                  className="rounded-full bg-surface-secondary px-3 py-1 text-caption text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+                >
+                  {loadingOlder ? "加载中…" : `查看更早的 ${totalBefore} 条`}
+                </button>
+              ) : (
+                <span className="text-caption text-ink-tertiary">没有更早的消息了</span>
+              )}
+            </div>
+          )}
+
+          {items.map((message) => (
+            <MessageRow
+              key={message.id}
+              message={message}
+              artifact={artifactForMessage(artifacts, message)}
+            />
+          ))}
+
+          {footer}
+        </div>
+      </div>
+
+      {newBelow ? (
+        <button
+          type="button"
+          onClick={scrollToBottom}
+          className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full bg-brand px-3 py-1.5 text-caption font-medium text-white shadow-pop"
+        >
+          有新消息 ↓
+        </button>
+      ) : null}
+    </div>
+  );
+}

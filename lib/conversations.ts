@@ -237,3 +237,98 @@ export function listMessages(db: DB, conversationId: string, limit = 100): Messa
     createdAt: row.created_at,
   }));
 }
+
+export interface MessagePage {
+  items: MessageSummary[];
+  hasMore: boolean;
+  totalBefore: number;
+}
+
+/** Latest page of messages (plan §4.5), newest first internally but returned ascending. */
+export function listRecentMessages(
+  db: DB,
+  conversationId: string,
+  options: { limit?: number; before?: string | null } = {},
+): MessagePage {
+  const limit = Math.min(Math.max(options.limit ?? 10, 1), 100);
+  let cursor: number | null = null;
+  if (options.before) {
+    const row = db
+      .prepare("SELECT rowid AS rid FROM message WHERE id = ? AND conversation_id = ?")
+      .get(options.before, conversationId) as { rid: number } | undefined;
+    if (!row) return { items: [], hasMore: false, totalBefore: 0 };
+    cursor = row.rid;
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT rowid AS rid, * FROM message
+       WHERE conversation_id = ? AND (? IS NULL OR rowid < ?)
+       ORDER BY rowid DESC LIMIT ?`,
+    )
+    .all(conversationId, cursor, cursor, limit + 1) as (MessageRow & { rid: number })[];
+
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit).reverse();
+  const oldestRowId = page.length > 0 ? page[0].rid : null;
+  let totalBefore = 0;
+  if (oldestRowId !== null) {
+    const count = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM message WHERE conversation_id = ? AND rowid < ?",
+      )
+      .get(conversationId, oldestRowId) as { count: number };
+    totalBefore = count.count;
+  }
+
+  return {
+    items: page.map((row) => ({
+      id: row.id,
+      conversationId: row.conversation_id,
+      senderType: row.sender_type,
+      senderKey: row.sender_key,
+      contentMd: row.content_md,
+      runId: row.run_id,
+      createdAt: row.created_at,
+    })),
+    hasMore,
+    totalBefore,
+  };
+}
+
+export type ConversationMutation =
+  | { ok: true; conversation: ConversationSummary }
+  | { ok: false; code: string; message: string; status: number };
+
+export function updateConversationTitle(
+  db: DB,
+  id: string,
+  title: string | undefined,
+): ConversationMutation {
+  const conversation = getConversation(db, id);
+  if (!conversation) {
+    return { ok: false, code: "conversation_not_found", message: "任务不存在", status: 404 };
+  }
+  if (title === undefined) return { ok: true, conversation };
+  const trimmed = title.trim();
+  if (!trimmed || Array.from(trimmed).length > 40) {
+    return { ok: false, code: "invalid_title", message: "任务标题需为 1–40 个字符", status: 400 };
+  }
+  db.prepare("UPDATE conversation SET title = ?, updated_at = ? WHERE id = ?").run(
+    trimmed,
+    nowIso(),
+    id,
+  );
+  return { ok: true, conversation: getConversation(db, id)! };
+}
+
+export function deleteConversation(
+  db: DB,
+  id: string,
+): { ok: true } | { ok: false; code: string; message: string; status: number } {
+  if (!getConversation(db, id)) {
+    return { ok: false, code: "conversation_not_found", message: "任务不存在", status: 404 };
+  }
+  db.prepare("DELETE FROM conversation WHERE id = ?").run(id);
+  return { ok: true };
+}
