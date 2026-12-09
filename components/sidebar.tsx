@@ -1,0 +1,314 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  CalendarIcon,
+  ChevronRightIcon,
+  FolderIcon,
+  HomeIcon,
+  PanelIcon,
+  PlusIcon,
+  SparkIcon,
+} from "@/components/icons";
+import { IconButton } from "@/components/icon-button";
+import { NewProjectDialog } from "@/components/new-project-dialog";
+import { StatusDot } from "@/components/status-dot";
+import { folderStatusLabel } from "@/lib/folder-status";
+import type { ProjectSummary } from "@/lib/projects";
+
+export interface SidebarTask {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
+export interface SidebarProject extends ProjectSummary {
+  tasks: SidebarTask[];
+}
+
+export function Sidebar({ projects }: { projects: SidebarProject[] }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [collapsed, setCollapsed] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [creatingTaskFor, setCreatingTaskFor] = useState<string | null>(null);
+
+  useEffect(() => {
+    const match = pathname.match(/^\/projects\/([^/]+)/);
+    if (match) {
+      setExpanded((previous) => {
+        if (previous.has(match[1])) return previous;
+        const next = new Set(previous);
+        next.add(match[1]);
+        return next;
+      });
+    }
+  }, [pathname]);
+
+  function toggleProject(projectId: string) {
+    setExpanded((previous) => {
+      const next = new Set(previous);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  }
+
+  async function createTask(project: SidebarProject) {
+    if (project.folderStatus !== "ok" || creatingTaskFor) return;
+    setCreatingTaskFor(project.id);
+    try {
+      const reusable = project.tasks.find((task) => task.messageCount === 0);
+      let conversationId = reusable?.id;
+      if (!conversationId) {
+        const response = await fetch("/api/conversations", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ project_id: project.id }),
+        });
+        const payload = await response.json();
+        if (!response.ok) return;
+        conversationId = payload.data.id as string;
+      }
+      router.push(`/tasks/${conversationId}`);
+      router.refresh();
+    } finally {
+      setCreatingTaskFor(null);
+    }
+  }
+
+  return (
+    <aside
+      className={`sticky top-0 flex h-dvh shrink-0 flex-col border-r-[.5px] border-line-subtle bg-surface-secondary transition-[width] duration-180 ease-sidebar ${
+        collapsed ? "w-16" : "w-16 md:w-60"
+      }`}
+      data-collapsed={collapsed ? "true" : "false"}
+    >
+      <div className="flex h-14 items-center justify-between px-3">
+        <Link href="/" className="flex min-w-0 items-center gap-2 rounded-m">
+          <span className="grid h-5 w-5 shrink-0 place-items-center rounded-xs bg-brand text-white">
+            <SparkIcon size={12} />
+          </span>
+          {!collapsed ? (
+            <span className="hidden truncate text-h3 font-semibold text-ink-primary md:inline">
+              Atoms
+            </span>
+          ) : null}
+        </Link>
+        <span className="hidden md:inline-flex">
+          <IconButton
+            label={collapsed ? "展开侧栏" : "收起侧栏"}
+            size="sm"
+            onClick={() => setCollapsed((value) => !value)}
+          >
+            <PanelIcon size={14} />
+          </IconButton>
+        </span>
+      </div>
+
+      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3 pb-3">
+        <NavLink
+          href="/"
+          label="首页"
+          icon={<HomeIcon />}
+          active={pathname === "/"}
+          collapsed={collapsed}
+        />
+
+        <section className="mt-4" aria-labelledby="sidebar-projects-heading">
+          <div className="flex h-7 items-center justify-between pl-2.5">
+            {!collapsed ? (
+              <h2
+                id="sidebar-projects-heading"
+                className="hidden text-micro uppercase tracking-[0.04em] text-ink-tertiary md:block"
+              >
+                项目
+              </h2>
+            ) : null}
+            {!collapsed ? (
+              <span className="hidden md:inline-flex">
+                <IconButton
+                  label="新建项目"
+                  size="sm"
+                  onClick={() => setDialogOpen(true)}
+                >
+                  <PlusIcon size={14} />
+                </IconButton>
+              </span>
+            ) : null}
+          </div>
+
+          {projects.length === 0 ? (
+            !collapsed ? (
+              <p className="hidden px-2.5 py-1 text-caption text-ink-tertiary md:block">
+                还没有项目
+              </p>
+            ) : null
+          ) : (
+            <ul className="space-y-0.5" aria-label="项目列表">
+              {projects.map((project) => {
+                const isExpanded = expanded.has(project.id);
+                const active = pathname === `/projects/${project.id}`;
+                const folderOk = project.folderStatus === "ok";
+                return (
+                  <li key={project.id}>
+                    <div
+                      className={`group/row relative flex h-8 items-center rounded-m pr-1 text-small transition-colors duration-120 hover:bg-hover ${
+                        active ? "bg-brand-tint8" : ""
+                      }`}
+                    >
+                      {active ? (
+                        <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-brand" />
+                      ) : null}
+
+                      {!collapsed ? (
+                        <button
+                          type="button"
+                          aria-label={isExpanded ? `收起「${project.name}」任务` : `展开「${project.name}」任务`}
+                          aria-expanded={isExpanded}
+                          onClick={() => toggleProject(project.id)}
+                          className="ml-0.5 hidden h-5 w-5 shrink-0 items-center justify-center rounded-xs text-ink-tertiary transition-transform duration-160 hover:text-ink-primary md:inline-flex"
+                        >
+                          <ChevronRightIcon
+                            size={12}
+                            className={isExpanded ? "rotate-90" : ""}
+                          />
+                        </button>
+                      ) : null}
+
+                      <Link
+                        href={`/projects/${project.id}`}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pl-1"
+                        title={project.name}
+                      >
+                        <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                          <FolderIcon size={16} className="text-ink-secondary" />
+                          <StatusDot
+                            status={project.folderStatus}
+                            label={folderStatusLabel(project.folderStatus)}
+                            hideWhenOk
+                            className="absolute -bottom-0.5 -right-0.5 ring-2 ring-surface-secondary"
+                          />
+                        </span>
+                        {!collapsed ? (
+                          <span className="hidden min-w-0 truncate text-small font-medium text-ink-primary md:inline">
+                            {project.name}
+                          </span>
+                        ) : null}
+                      </Link>
+
+                      {!collapsed ? (
+                        <span className="hidden items-center gap-0.5 opacity-0 transition-opacity duration-120 group-hover/row:opacity-100 group-focus-within/row:opacity-100 md:flex">
+                          <IconButton
+                            label={
+                              folderOk
+                                ? `在「${project.name}」中新建任务`
+                                : "请先恢复项目文件夹"
+                            }
+                            size="sm"
+                            disabled={!folderOk || creatingTaskFor !== null}
+                            onClick={() => void createTask(project)}
+                          >
+                            <PlusIcon size={14} />
+                          </IconButton>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {isExpanded && !collapsed ? (
+                      <ul className="ml-5 border-l-[.5px] border-line-subtle pl-1 md:block">
+                        {project.tasks.length === 0 ? (
+                          <li className="hidden px-2 py-1 text-caption text-ink-tertiary md:block">
+                            还没有任务
+                          </li>
+                        ) : (
+                          project.tasks.map((task) => {
+                            const taskActive = pathname === `/tasks/${task.id}`;
+                            return (
+                              <li key={task.id}>
+                                <Link
+                                  href={`/tasks/${task.id}`}
+                                  aria-current={taskActive ? "page" : undefined}
+                                  className={`relative flex h-7 items-center rounded-m px-2 text-small text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary ${
+                                    taskActive ? "bg-brand-tint8 text-ink-primary" : ""
+                                  }`}
+                                >
+                                  {taskActive ? (
+                                    <span className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand" />
+                                  ) : null}
+                                  <span className="truncate">{task.title}</span>
+                                </Link>
+                              </li>
+                            );
+                          })
+                        )}
+                      </ul>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        <div className="mt-4">
+          <NavLink
+            href="/schedules"
+            label="定时任务"
+            icon={<CalendarIcon />}
+            active={pathname === "/schedules"}
+            collapsed={collapsed}
+          />
+        </div>
+      </nav>
+
+      <NewProjectDialog
+        open={dialogOpen}
+        onClose={() => setDialogOpen(false)}
+        onCreated={(project) => {
+          setDialogOpen(false);
+          router.push(`/projects/${project.id}`);
+          router.refresh();
+        }}
+      />
+    </aside>
+  );
+}
+
+function NavLink({
+  href,
+  label,
+  icon,
+  active,
+  collapsed,
+}: {
+  href: string;
+  label: string;
+  icon: ReactNode;
+  active: boolean;
+  collapsed: boolean;
+}) {
+  return (
+    <Link
+      href={href}
+      aria-current={active ? "page" : undefined}
+      title={label}
+      className={`flex h-9 items-center gap-2.5 rounded-m px-2.5 text-small font-medium transition-colors duration-120 ${
+        active
+          ? "bg-brand-tint8 text-ink-primary shadow-selected"
+          : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+      }`}
+    >
+      <span className={`grid h-4 w-4 shrink-0 place-items-center ${active ? "text-brand" : ""}`}>
+        {icon}
+      </span>
+      {!collapsed ? (
+        <span className="hidden truncate md:inline">{label}</span>
+      ) : null}
+    </Link>
+  );
+}

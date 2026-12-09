@@ -1,0 +1,58 @@
+import type { Metadata } from "next";
+import type { ReactNode } from "react";
+import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
+import "@/app/globals.css";
+import { Sidebar, type SidebarProject } from "@/components/sidebar";
+import { listConversations } from "@/lib/conversations";
+import { getDb } from "@/lib/db";
+import { listProjects } from "@/lib/projects";
+
+const sans = IBM_Plex_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500", "600"],
+  variable: "--font-plex-sans",
+  display: "swap",
+});
+
+const mono = IBM_Plex_Mono({
+  subsets: ["latin"],
+  weight: ["400"],
+  variable: "--font-plex-mono",
+  display: "swap",
+});
+
+export const metadata: Metadata = {
+  title: "Atoms",
+  description: "本地多 Agent 协作工作台 Demo",
+};
+
+export const dynamic = "force-dynamic";
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  const db = getDb();
+  const projects = listProjects(db);
+  const conversations = listConversations(db, { limit: 500 });
+  const sidebarProjects: SidebarProject[] = projects.map((project) => ({
+    ...project,
+    tasks: conversations
+      .filter((conversation) => conversation.projectId === project.id)
+      .slice(0, 5)
+      .map((conversation) => ({
+        id: conversation.id,
+        title: conversation.title,
+        updatedAt: conversation.updatedAt,
+        messageCount: conversation.messageCount,
+      })),
+  }));
+
+  return (
+    <html lang="zh-CN" className={`${sans.variable} ${mono.variable}`}>
+      <body>
+        <div className="flex min-h-dvh bg-surface-base">
+          <Sidebar projects={sidebarProjects} />
+          <main className="flex min-w-0 flex-1 flex-col">{children}</main>
+        </div>
+      </body>
+    </html>
+  );
+}
