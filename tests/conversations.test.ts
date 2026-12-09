@@ -1,0 +1,118 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  addUserMessage,
+  createConversation,
+  getConversation,
+  listConversations,
+  listMessages,
+} from "@/lib/conversations";
+import { createDatabase } from "@/lib/db";
+import { createProject } from "@/lib/projects";
+import { cleanupTempRoots, makeTempRoot } from "./helpers";
+
+afterEach(() => cleanupTempRoots());
+
+function setupProject(db: ReturnType<typeof createDatabase>) {
+  const root = makeTempRoot();
+  const folder = path.join(root, "project");
+  fs.mkdirSync(folder);
+  const result = createProject(
+    db,
+    { name: "演示项目", folder_path: folder },
+    { allowedRoots: [root] },
+  );
+  if (!result.ok) throw new Error("project setup failed");
+  return result.project;
+}
+
+describe("conversations", () => {
+  it("creates a normal task with the default title", () => {
+    const db = createDatabase(":memory:");
+    const result = createConversation(db, {});
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.conversation.title).toBe("新任务");
+    expect(result.conversation.projectId).toBeNull();
+  });
+
+  it("keeps the project a task was created in", () => {
+    const db = createDatabase(":memory:");
+    const project = setupProject(db);
+    const result = createConversation(db, { project_id: project.id });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.conversation.projectId).toBe(project.id);
+    expect(result.conversation.projectName).toBe("演示项目");
+  });
+
+  it("rejects a task in a project that does not exist", () => {
+    const db = createDatabase(":memory:");
+    const result = createConversation(db, { project_id: "prj_missing" });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("project_not_found");
+    expect(result.status).toBe(404);
+  });
+
+  it("names a task after its first message and keeps the title afterwards", () => {
+    const db = createDatabase(":memory:");
+    const created = createConversation(db, {});
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    addUserMessage(db, created.conversation.id, "帮我做一份登录页改版方案，包含桌面端与移动端");
+    let conversation = getConversation(db, created.conversation.id)!;
+    expect(conversation.title).toBe("帮我做一份登录页改版方案，包含桌面端与移动端".slice(0, 20));
+    expect(conversation.messageCount).toBe(1);
+
+    addUserMessage(db, created.conversation.id, "再补一份错误态说明");
+    conversation = getConversation(db, created.conversation.id)!;
+    expect(conversation.title).toBe("帮我做一份登录页改版方案，包含桌面端与移动端".slice(0, 20));
+    expect(conversation.messageCount).toBe(2);
+  });
+
+  it("rejects an empty message", () => {
+    const db = createDatabase(":memory:");
+    const created = createConversation(db, {});
+    if (!created.ok) throw new Error("create failed");
+
+    const result = addUserMessage(db, created.conversation.id, "   ");
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("empty_message");
+  });
+
+  it("lists messages in chronological order", () => {
+    const db = createDatabase(":memory:");
+    const created = createConversation(db, {});
+    if (!created.ok) throw new Error("create failed");
+
+    addUserMessage(db, created.conversation.id, "第一条");
+    addUserMessage(db, created.conversation.id, "第二条");
+
+    expect(listMessages(db, created.conversation.id).map((message) => message.contentMd)).toEqual([
+      "第一条",
+      "第二条",
+    ]);
+  });
+
+  it("filters the recent task switcher by project and excludes the current task", () => {
+    const db = createDatabase(":memory:");
+    const project = setupProject(db);
+    const projectTask = createConversation(db, { project_id: project.id });
+    const normalTask = createConversation(db, {});
+    if (!projectTask.ok || !normalTask.ok) throw new Error("create failed");
+
+    const projectOnly = listConversations(db, { projectId: project.id });
+    expect(projectOnly.map((item) => item.id)).toEqual([projectTask.conversation.id]);
+
+    const others = listConversations(db, { excludeId: projectTask.conversation.id });
+    expect(others.map((item) => item.id)).toEqual([normalTask.conversation.id]);
+  });
+});
