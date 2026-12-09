@@ -1,97 +1,103 @@
 # Atoms Demo
 
-Atoms 风格的多 Agent 协作工作台 Demo。当前完成 **D1（骨架、令牌与侧栏）** 与 **D2（项目与文件夹绑定）**，工作区可运行；D3–D6 按 `atoms-mvp-demo-plan-v3.0.md` 继续。
+Atoms 风格的多 Agent 协作工作台 Demo。按 `atoms-mvp-demo-plan-v3.0.md` 完成 **D1–D5**，并做了 **D6 的部分视觉/可访问性走查**；工作区可运行。
 
 ## 技术栈
 
 - Next.js 16（App Router）+ React 19 + TypeScript
-- Tailwind CSS 3，设计令牌以 CSS 变量挂在 `:root`（`app/globals.css`），再映射到 Tailwind theme
-- SQLite（better-sqlite3，WAL 模式），完整数据表按方案 §10 建好
-- Vitest + Testing Library（68 个测试）
+- Tailwind CSS 3；设计令牌以 CSS 变量挂在 `:root`（`app/globals.css`），映射到 Tailwind theme
+- SQLite（better-sqlite3，WAL）；方案 §10 全量表
+- Vitest + Testing Library（123 个测试）
+- SSE 实时事件；单进程 Orchestrator 与定时器（Demo 级）
 
 ## 启动
 
 ```bash
-npm install            # 已带 .npmrc（legacy-peer-deps），规避 npm 10 arborist 的 peer 解析崩溃
-npm run seed           # 可选：创建 demo-workspace/ 下两个演示项目与一条示例任务
+npm install            # .npmrc 已带 legacy-peer-deps，规避 npm 10 arborist 崩溃
+npm run seed           # 可选：demo-workspace/ 下两个演示项目与示例任务
 npm run dev            # http://localhost:3000
 ```
 
-常用命令：
-
 | 命令 | 说明 |
 |---|---|
-| `npm test` | Vitest 全量测试 |
+| `npm test` | Vitest 全量 |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run build` | 生产构建（Turbopack） |
-| `npm run seed` | 开发用演示数据（不通过界面/公开 API 暴露） |
-| `npm run demo:reset` | 开发用重置：只删本地 SQLite，不删项目文件夹 |
+| `npm run seed` / `npm run demo:reset` | 开发用演示数据 / 重置本地 SQLite（不删项目文件夹） |
 
-环境变量：
+环境变量：`ATOMS_DB_PATH`（默认 `./data/atoms.db`）、`ATOMS_ALLOWED_ROOTS`（默认用户主目录，逗号分隔）、`ATOMS_UPLOADS_DIR`（默认 `./data/uploads`）、`ATOMS_EXECUTOR_DISABLED`（测试用）。
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `ATOMS_DB_PATH` | `./data/atoms.db` | SQLite 路径 |
-| `ATOMS_ALLOWED_ROOTS` | 用户主目录 | 允许绑定项目文件夹的根目录（逗号分隔） |
+## 分阶段完成情况
 
-## D1 范围与验收
+### D1 骨架、令牌与侧栏
 
-| 验收 | 实现 | 证据 |
-|---|---|---|
-| AC-F01 打开即用、侧栏三入口、无重置入口 | `components/sidebar.tsx`、`app/layout.tsx` | `tests/sidebar.test.tsx`、截图 |
-| AC-F02 无项目起始态、空输入禁用、示例只填入 | `components/home-start.tsx`、`components/composer.tsx` | `tests/home.test.tsx` |
-| AC-F03 项目态问候与「项目」去重 | `components/home-start.tsx` | `tests/home.test.tsx` |
-| AC-F04 侧栏项目列表、主区无项目卡片 | `components/sidebar.tsx`、`lib/projects.ts` | `tests/projects.test.ts`、截图 |
-| AC-F05 三个 `+` 的语义与 Tooltip | `components/sidebar.tsx`、`components/new-project-dialog.tsx`、`components/composer.tsx` | `tests/sidebar.test.tsx`、`tests/composer.test.tsx` |
-| AC-V01–V05 字体/色板/侧栏/Header/首页 | `app/globals.css`、`tailwind.config.ts`、`components/header.tsx` | 1440/1024/768/375 截图 |
+- 侧栏 240/64、首页/项目/定时任务、三个 `+`、Header、空态；设计令牌与 IBM Plex 自托管。
+- 无项目/项目态问候语（「项目」后缀去重）、输入禁用态、示例 chip 只填入。
+- AC-F01–F05、AC-V01–V05 覆盖。
 
-## D2 范围与验收
+### D2 项目与文件夹绑定
 
-| 验收 | 实现 | 证据 |
-|---|---|---|
-| AC-F17 文件夹必填 | 创建与重绑均要求 `folder_path`，缺失 400 `folder_required` | `tests/projects.test.ts`、`tests/api.test.ts` |
-| AC-F18 文件夹校验 | 绝对路径/存在/目录/可写探测/允许根/系统目录/重复绑定/标记冲突 | `tests/projects.test.ts` |
-| AC-F19 绑定标记 | 创建写 `.atoms-project.json`（含 project_id / marker_id） | `tests/projects.test.ts` |
-| AC-F20 权限异常阻断 | 侧栏禁用 `+`、发送与新建任务服务端返回 409 `folder_unavailable`、横幅提示 | `tests/conversations.test.ts`、`tests/api.test.ts` |
-| AC-F21 重新校验 | 打开项目（服务端）、Header 状态点手动点击、页面重新可见、横幅 | `components/folder-status-badge.tsx`、`tests/banner.test.tsx` |
-| AC-F22 重新绑定 | `⋯ → 重新绑定文件夹`，校验新目录、写新标记、旧目录保留 | `tests/projects.test.ts`、E2E |
-| AC-F23 迁移 | 勾选迁移后复制缺失产出；内容相同跳过；不同写 `.conflict-N`；旧目录不删 | `tests/projects.test.ts` |
-| AC-F24 删除项目 | 确认框显示任务数与「文件夹内容不会被删除」；删记录与标记，磁盘文件保留 | `tests/projects.test.ts`、`tests/api.test.ts`、E2E |
-| AC-F25 项目唯一性 | 重名 409 `duplicate_name`；同文件夹重复绑定被拒 | `tests/projects.test.ts`、`tests/api.test.ts` |
-| AC-V15 项目行与双 `+` | 行内 `+` 与 `⋯` 悬停出现，菜单四项 Tooltip 区分 | `tests/sidebar.test.tsx`、截图 |
-| AC-V16 文件夹校验态 | 新建/重绑共用 idle/checking/ok/error/conflict 五态 | `tests/sidebar.test.tsx`、截图 |
+- 项目 CRUD（名称/描述、重名 409）、删除只删应用记录与标记，保留磁盘文件。
+- 文件夹校验：绝对路径、存在、目录、写权限探测、允许根、系统目录、重复绑定、标记冲突。
+- 重新校验（打开/手动/`visibilitychange`）、重新绑定与产出迁移（冲突另存）、系统目录选择器（不可用降级手动输入）。
+- `⋯` 菜单、任务抽屉、异常横幅；发送与新建任务在服务端 409 `folder_unavailable`。
+- AC-F17–F25、AC-V15–V16 覆盖。
 
-D2 同时包含：
+### D3 任务、消息与执行
 
-- 项目编辑（名称/描述，重名 409）、`⋯` 菜单（编辑/重新绑定/在文件管理器中打开/删除）、删除确认。
-- 系统目录选择器（macOS `osascript`、Windows PowerShell、Linux `zenity`），不可用时自动降级为手动输入。
-- 项目任务抽屉（`查看全部`，480 宽，按更新时间倒序）。
-- 文件夹异常横幅（重绑动作、关闭、`visibilitychange` 重新校验）。
+- **离线确定性 Agent 引擎**：Macro/Mark/Michael/Martin/Max，角色边界提示（`@Max 请写实现` 返回边界并建议 Martin）。
+- Run/Task 状态机、串行编排、计划卡、流式 `agent.delta`、SSE（`after_seq` + `Last-Event-ID` 补偿）、停止、失败传播与重试。
+- 消息流：最近 10 条、加载更早与滚动补偿、新消息胶囊、执行块折叠/展开/最近 50 步。
+- AC-F06–F16 覆盖（详见测试）。
+
+### D4 产出落盘
+
+- Artifact：front-matter、原子写（tmp + rename）、瞬时错误自动重试、错误分类、`artifact_write_status`、README 索引。
+- 480px 产出抽屉、Header「产出」、消息卡片状态行、失败横幅、单条/批量补写。
+- 删除任务保留 Artifact 行与磁盘文件（`conversation_id`/`run_id` 置空）；普通任务不落盘。
+- AC-F26–F33、AC-F47 覆盖。
+
+### D5 输入区与定时任务
+
+- 附件真实上传（`data/uploads`）、文本抽取、图片仅元数据；5MB/5 个/10MB 限制；chip 上传/移除；发送中禁用。
+- 上下文引用：最多 3 个历史任务、最近 10 条、每条 500 字、合计 6000 字；失效引用忽略并回 `warnings`。
+- 附件与上下文注入 Run，角色输出追加「参考资料」段落。
+- 定时任务：直接执行 / Macro 拆解、项目作用域、目录预检、到期触发（30s 单进程调度）、立即执行、启停、编辑、删除、最近 20 次执行。
+- AC-F34–F47 覆盖（`cron` 仅存储，不自动排期，见偏差）。
+
+### D6 视觉与可访问性（部分）
+
+- 焦点环、Modal 焦点陷阱与 Esc、`prefers-reduced-motion`、375/768/1024/1440 无横向页面溢出、Toast/错误 `role`。
+- **未完成**：<768 侧栏抽屉与移动端表格卡片化、下拉菜单 ↑↓ 键盘导航、自动化截图回归。
+
+## 验收与验证
+
+- `npm test`：15 个文件 / **123 个测试通过**。
+- `npm run typecheck`：0；`npm run build`：0，无警告。
+- 真实运行 E2E（Chrome 无头 + Next 生产构建）：
+  - D1/D2：项目创建、改名、重绑、目录异常横幅与恢复、删除留存。
+  - D3：发送 → 计划卡/流式输出 → 完成；停止 → cancelled；`[fail:michael]` → failed + 重试；消息分页。
+  - D4：6 个产出文件 + README 落盘，抽屉显示 6 项全部成功，消息卡状态行。
+  - D5：附件 + 上下文注入出现在角色「参考资料」；定时任务 UI 创建、立即执行 succeeded；把 `next_run_at` 置为过去后 5s 内单次触发并推进下次时间。
+- 截图随 issue 评论交付。
 
 ## 目录
 
 ```text
-app/                 页面与 REST 路由
-components/          侧栏、Header、输入区、弹窗、任务抽屉、Toast
-lib/                 领域与边界：db、projects、conversations、folders、runtime
+app/                 页面与 REST/SSE 路由
+components/          侧栏、Header、输入区、消息流、执行面板、抽屉、弹窗
+lib/                 领域：projects、folders、conversations、runs、artifacts、attachments、schedules、runtime
 tests/               Vitest（领域/API/组件）
-scripts/             seed / reset（开发脚本）
-data/                本地 SQLite（gitignore）
-demo-workspace/      seed 生成的演示项目文件夹（gitignore）
+scripts/             seed / reset
+data/                SQLite 与上传文件（gitignore）
+demo-workspace/      演示项目文件夹（gitignore）
 ```
 
-## 尚未实现（按方案后续阶段）
+## 偏差与剩余项
 
-- **D3**：五角色与 Macro 拆解、Run/RunEvent、SSE、执行过程块、最近 10 条分页、停止与失败传播。
-- **D4**：Artifact 落盘、原子写、重试/补写、产出抽屉、消息卡片状态行。
-- **D5**：附件真实上传、上下文关联、定时任务两种模式与项目作用域。
-- **D6**：完整响应式抽屉、键盘走查、对比度、reduce motion 全量验证、截图回归。
-
-## 实现说明与已知偏差
-
-- 文件夹校验错误码采用方案 §5.2 的命名（`relative_path`、`path_not_found` 等），创建/重绑接口复用同一套；§11.2 的另一套命名未重复实现。
-- 重新绑定时会删除旧目录中属于本项目的 `.atoms-project.json`，避免旧目录被标记占用；旧目录中的用户文件与产出一律保留。方案未明确该标记的处理，这是一次可逆的工程取舍。
-- 项目路径的「中间省略」用字符截断 + CSS 截断近似，完整路径在 `title` 中。
-- 375px 下的移动端抽屉导航属于 D6；当前 <768 时侧栏收为 64px 图标栏，已验证无横向溢出。
-- 侧栏任务行在项目页高亮项目；任务页暂不高亮所属项目（需要跨路由上下文，D3 处理）。
-- 系统目录选择器在无桌面环境（CI/无 zenity）下返回 501，界面提示手动输入路径。
+- **Agent 引擎**：未接入外部 LLM 网关，使用确定性离线输出（方案的「离线兜底」路径）；`lib/agents.ts` 是后续替换点。
+- **失败注入**：演示 token `[fail:<agent>]` 会从用户消息中隐藏，仅用于验证失败传播/重试。
+- **定时任务**：`cron` 频率可保存但不自动排期；跨实例/补跑不在范围。
+- **D6 未完成**：移动端侧栏抽屉、定时任务表格转卡片、菜单方向键、自动截图回归；当前 <768 为 64px 图标栏、表格横向滚动。
+- **产出**：未实现导出打包与产物内容预览（详情 API 已存在）；启动时未清理超 1h 的 `.tmp-*`（原子写已保证不产生半截文件）。
+- 文件夹错误码沿用方案 §5.2 命名；重绑会清理旧目录中属于本项目的 `.atoms-project.json`。

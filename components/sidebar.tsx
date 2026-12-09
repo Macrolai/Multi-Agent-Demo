@@ -47,6 +47,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
   const [rebindTarget, setRebindTarget] = useState<SidebarProject | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SidebarProject | null>(null);
   const [drawerTarget, setDrawerTarget] = useState<SidebarProject | null>(null);
+  const [taskProjectId, setTaskProjectId] = useState<string | null>(null);
 
   useEffect(() => {
     const match = pathname.match(/^\/projects\/([^/]+)/);
@@ -58,6 +59,34 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
         return next;
       });
     }
+  }, [pathname]);
+
+  useEffect(() => {
+    const match = pathname.match(/^\/tasks\/([^/]+)/);
+    if (!match) {
+      setTaskProjectId(null);
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/conversations/${match[1]}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((payload) => {
+        if (cancelled || !payload?.data?.projectId) return;
+        const projectId = payload.data.projectId as string;
+        setTaskProjectId(projectId);
+        setExpanded((previous) => {
+          if (previous.has(projectId)) return previous;
+          const next = new Set(previous);
+          next.add(projectId);
+          return next;
+        });
+      })
+      .catch(() => {
+        // sidebar highlight is best-effort
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [pathname]);
 
   useEffect(() => {
@@ -210,7 +239,8 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
             <ul className="space-y-0.5" aria-label="项目列表">
               {projects.map((project) => {
                 const isExpanded = expanded.has(project.id);
-                const active = pathname === `/projects/${project.id}`;
+                const active =
+                  pathname === `/projects/${project.id}` || taskProjectId === project.id;
                 const folderOk = project.folderStatus === "ok";
                 return (
                   <li key={project.id}>
