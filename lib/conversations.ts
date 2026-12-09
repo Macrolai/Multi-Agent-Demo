@@ -1,5 +1,6 @@
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
+import { verifyProjectFolder } from "@/lib/folders";
 
 export interface ConversationSummary {
   id: string;
@@ -81,6 +82,24 @@ export function getConversation(db: DB, id: string): ConversationSummary | null 
   return row ? toConversation(row) : null;
 }
 
+function folderUnavailable(db: DB, projectId: string): boolean {
+  const row = db
+    .prepare("SELECT folder_path, folder_marker_id, folder_status FROM project WHERE id = ?")
+    .get(projectId) as
+    | { folder_path: string; folder_marker_id: string; folder_status: string }
+    | undefined;
+  if (!row) return false;
+  const status = verifyProjectFolder(row);
+  if (status !== row.folder_status) {
+    db.prepare("UPDATE project SET folder_status = ?, last_verified_at = ? WHERE id = ?").run(
+      status,
+      nowIso(),
+      projectId,
+    );
+  }
+  return status !== "ok";
+}
+
 export type ConversationResult =
   | { ok: true; conversation: ConversationSummary }
   | { ok: false; code: string; message: string; status: number };
@@ -102,6 +121,14 @@ export function createConversation(
     const project = db.prepare("SELECT id FROM project WHERE id = ?").get(projectId);
     if (!project) {
       return { ok: false, code: "project_not_found", message: "项目不存在", status: 404 };
+    }
+    if (folderUnavailable(db, projectId)) {
+      return {
+        ok: false,
+        code: "folder_unavailable",
+        message: "项目文件夹不可用，暂不能新建任务",
+        status: 409,
+      };
     }
   }
 
@@ -139,6 +166,14 @@ export function addUserMessage(
   const text = typeof content === "string" ? content.trim() : "";
   if (!text) {
     return { ok: false, code: "empty_message", message: "消息内容不能为空", status: 400 };
+  }
+  if (conversation.projectId && folderUnavailable(db, conversation.projectId)) {
+    return {
+      ok: false,
+      code: "folder_unavailable",
+      message: "项目文件夹不可用，暂时不能发送",
+      status: 409,
+    };
   }
 
   const now = nowIso();

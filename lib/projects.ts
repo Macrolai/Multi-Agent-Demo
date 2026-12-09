@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DB } from "@/lib/db";
@@ -6,6 +7,7 @@ import {
   type FolderStatus,
   allowedRootsFromEnv,
   deleteMarker,
+  readMarker,
   validateFolderPath,
   verifyProjectFolder,
   writeMarker,
@@ -170,7 +172,7 @@ export function createProject(
 
   const now = nowIso();
   const id = `prj_${crypto.randomUUID()}`;
-  const markerId = crypto.randomUUID();
+  const markerId = randomUUID();
   const realPath = check.realPath;
 
   try {
@@ -241,4 +243,291 @@ function projectReadme(name: string): string {
     "暂无运行。",
     "",
   ].join("\n");
+}
+
+export type ProjectMutationResult =
+  | { ok: true; project: ProjectSummary }
+  | { ok: false; code: string; message: string; status: number };
+
+/** Edit name/description only (plan §11.2 PATCH; folder binding is immutable here). */
+export function updateProject(
+  db: DB,
+  id: string,
+  input: { name?: unknown; description?: unknown },
+): ProjectMutationResult {
+  const current = getProject(db, id);
+  if (!current) {
+    return { ok: false, code: "project_not_found", message: "项目不存在", status: 404 };
+  }
+
+  let name = current.name;
+  if (input.name !== undefined) {
+    if (typeof input.name !== "string") {
+      return { ok: false, code: "invalid_name", message: "项目名称格式不正确", status: 400 };
+    }
+    name = input.name.trim();
+    if (name.length === 0 || name.length > 40) {
+      return { ok: false, code: "invalid_name", message: "项目名称需为 1–40 个字符", status: 400 };
+    }
+    const duplicate = db
+      .prepare("SELECT id FROM project WHERE name = ? COLLATE NOCASE AND id != ?")
+      .get(name, id) as { id: string } | undefined;
+    if (duplicate) {
+      return { ok: false, code: "duplicate_name", message: "已存在同名项目", status: 409 };
+    }
+  }
+
+  let description = current.description;
+  if (input.description !== undefined) {
+    if (input.description !== null && typeof input.description !== "string") {
+      return { ok: false, code: "invalid_description", message: "项目描述格式不正确", status: 400 };
+    }
+    const value = typeof input.description === "string" ? input.description.trim() : "";
+    if (value.length > 200) {
+      return { ok: false, code: "invalid_description", message: "项目描述不能超过 200 个字符", status: 400 };
+    }
+    description = value || null;
+  }
+
+  db.prepare("UPDATE project SET name = ?, description = ?, updated_at = ? WHERE id = ?").run(
+    name,
+    description,
+    nowIso(),
+    id,
+  );
+  return { ok: true, project: getProject(db, id)! };
+}
+
+export interface DeleteProjectResult {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  status?: number;
+  removedAttachmentFiles?: number;
+}
+
+/**
+ * Delete application records only (plan §5.9). Files under the project folder
+ * are never touched; only the ownership marker is removed.
+ */
+export function deleteProject(db: DB, id: string): DeleteProjectResult {
+  const project = getProject(db, id);
+  if (!project) {
+    return { ok: false, code: "project_not_found", message: "项目不存在", status: 404 };
+  }
+
+  const storageKeys = db
+    .prepare("SELECT storage_key FROM attachment WHERE project_id = ?")
+    .all(id) as { storage_key: string }[];
+
+  const tx = db.transaction(() => {
+    db.prepare("DELETE FROM project WHERE id = ?").run(id);
+  });
+  tx();
+
+  const marker = readMarker(project.folderPath);
+  if (marker?.project_id === id) deleteMarker(project.folderPath);
+
+  let removed = 0;
+  for (const { storage_key } of storageKeys) {
+    const file = path.isAbsolute(storage_key)
+      ? storage_key
+      : path.join(/* turbopackIgnore: true */ process.cwd(), storage_key);
+    try {
+      fs.unlinkSync(file);
+      removed += 1;
+    } catch {
+      // best effort; attachments are application data
+    }
+  }
+
+  return { ok: true, removedAttachmentFiles: removed };
+}
+
+export interface RebindProjectInput {
+  folder_path?: unknown;
+  migrate?: unknown;
+}
+
+export interface MigrationSummary {
+  copied: number;
+  skipped: number;
+  conflicts: number;
+  missing: number;
+}
+
+export type RebindProjectResult =
+  | {
+      ok: true;
+      project: ProjectSummary;
+      migration: MigrationSummary | null;
+      warning?: string;
+    }
+  | { ok: false; errors: ProjectError[]; status: number };
+
+function sha256File(file: string): string {
+  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+}
+
+function conflictPath(target: string, index: number): string {
+  const parsed = path.parse(target);
+  return path.join(parsed.dir, `${parsed.name}.conflict-${index}${parsed.ext}`);
+}
+
+/** Re-point a project at a new folder (plan §5.8). Old files are never deleted. */
+export function rebindProject(
+  db: DB,
+  id: string,
+  input: RebindProjectInput,
+  options: { allowedRoots?: string[] } = {},
+): RebindProjectResult {
+  const row = db
+    .prepare("SELECT * FROM project WHERE id = ?")
+    .get(id) as (ProjectRow & { folder_marker_id: string }) | undefined;
+  if (!row) {
+    return {
+      ok: false,
+      errors: [{ code: "project_not_found", message: "项目不存在" }],
+      status: 404,
+    };
+  }
+
+  const rawPath = typeof input.folder_path === "string" ? input.folder_path.trim() : "";
+  if (!rawPath) {
+    return {
+      ok: false,
+      errors: [{ code: "folder_required", message: "请选择项目文件夹" }],
+      status: 400,
+    };
+  }
+
+  const allowedRoots = options.allowedRoots ?? allowedRootsFromEnv();
+  const check = validateFolderPath(rawPath, { db, allowedRoots, ignoreProjectId: id });
+  if (!check.ok || !check.realPath) {
+    return {
+      ok: false,
+      errors: check.errors.length
+        ? check.errors
+        : [{ code: "folder_required", message: "请选择项目文件夹" }],
+      status: 400,
+    };
+  }
+
+  const newPath = check.realPath;
+  if (newPath === row.folder_path) {
+    return {
+      ok: true,
+      project: getProject(db, id)!,
+      migration: null,
+      warning: "新文件夹与当前文件夹相同，未做改动",
+    };
+  }
+
+  const now = nowIso();
+  const markerId = randomUUID();
+  try {
+    writeMarker(newPath, {
+      schema: 1,
+      project_id: id,
+      project_name: row.name,
+      marker_id: markerId,
+      created_at: now,
+    });
+  } catch {
+    return {
+      ok: false,
+      errors: [{ code: "folder_write_failed", message: "无法写入项目标记文件" }],
+      status: 500,
+    };
+  }
+
+  try {
+    fs.mkdirSync(path.join(newPath, "runs"), { recursive: true });
+    fs.writeFileSync(path.join(newPath, "README.md"), projectReadme(row.name), {
+      encoding: "utf8",
+      flag: "wx",
+    });
+  } catch {
+    // best effort
+  }
+
+  try {
+    db.prepare(
+      `UPDATE project
+       SET folder_path = ?, folder_name = ?, folder_marker_id = ?, folder_status = 'ok',
+           bound_at = ?, last_verified_at = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(newPath, path.basename(newPath), markerId, now, now, now, id);
+  } catch {
+    deleteMarker(newPath);
+    return {
+      ok: false,
+      errors: [{ code: "folder_write_failed", message: "更新项目文件夹失败" }],
+      status: 500,
+    };
+  }
+
+  const oldMarker = readMarker(row.folder_path);
+  if (oldMarker?.project_id === id) deleteMarker(row.folder_path);
+
+  let migration: MigrationSummary | null = null;
+  let warning: string | undefined;
+  if (input.migrate === true) {
+    migration = migrateArtifacts(db, id, row.folder_path, newPath);
+    if (migration === null) {
+      warning = "旧文件夹不可访问，已跳过迁移";
+    }
+  }
+
+  return { ok: true, project: getProject(db, id)!, migration, warning };
+}
+
+function migrateArtifacts(
+  db: DB,
+  projectId: string,
+  oldFolder: string,
+  newFolder: string,
+): MigrationSummary | null {
+  let oldReal: string;
+  try {
+    oldReal = fs.realpathSync(oldFolder);
+    if (!fs.statSync(oldReal).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  const artifacts = db
+    .prepare("SELECT relative_path, content_hash FROM artifact WHERE project_id = ?")
+    .all(projectId) as { relative_path: string; content_hash: string }[];
+
+  const summary: MigrationSummary = { copied: 0, skipped: 0, conflicts: 0, missing: 0 };
+
+  for (const artifact of artifacts) {
+    const source = path.join(oldReal, artifact.relative_path);
+    const target = path.join(newFolder, artifact.relative_path);
+    if (!fs.existsSync(source)) {
+      summary.missing += 1;
+      continue;
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (!fs.existsSync(target)) {
+      fs.copyFileSync(source, target);
+      summary.copied += 1;
+      continue;
+    }
+    if (sha256File(source) === sha256File(target)) {
+      summary.skipped += 1;
+      continue;
+    }
+    let index = 1;
+    let candidate = conflictPath(target, index);
+    while (fs.existsSync(candidate)) {
+      index += 1;
+      candidate = conflictPath(target, index);
+    }
+    fs.copyFileSync(source, candidate);
+    summary.conflicts += 1;
+  }
+
+  return summary;
 }
