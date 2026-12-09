@@ -1,0 +1,47 @@
+"use client";
+
+import { useEffect, useState } from "react";
+
+interface ToastItem {
+  id: number;
+  message: string;
+}
+
+export function showToast(message: string): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("atoms:toast", { detail: { message } }));
+}
+
+export function Toaster() {
+  const [items, setItems] = useState<ToastItem[]>([]);
+
+  useEffect(() => {
+    function onToast(event: Event) {
+      const message = (event as CustomEvent<{ message: string }>).detail?.message;
+      if (!message) return;
+      const id = Date.now() + Math.random();
+      setItems((current) => [...current, { id, message }]);
+      window.setTimeout(() => {
+        setItems((current) => current.filter((item) => item.id !== id));
+      }, 3200);
+    }
+    window.addEventListener("atoms:toast", onToast);
+    return () => window.removeEventListener("atoms:toast", onToast);
+  }, []);
+
+  if (items.length === 0) return null;
+
+  return (
+    <div className="pointer-events-none fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 flex-col items-center gap-2">
+      {items.map((item) => (
+        <div
+          key={item.id}
+          role="status"
+          className="rounded-m bg-ink-dark px-3.5 py-2 text-small text-ink-inverse shadow-pop animate-enter"
+        >
+          {item.message}
+        </div>
+      ))}
+    </div>
+  );
+}

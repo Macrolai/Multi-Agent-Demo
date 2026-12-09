@@ -2,10 +2,8 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import type { ConversationSummary } from "@/lib/conversations";
 import type { ProjectSummary } from "@/lib/projects";
-import type { FolderStatus } from "@/lib/folder-status";
-import { folderStatusLabel } from "@/lib/folder-status";
 import { middleEllipsis, relativeTime } from "@/lib/format";
-import { StatusDot } from "@/components/status-dot";
+import { FolderStatusBadge } from "@/components/folder-status-badge";
 import { FolderIcon } from "@/components/icons";
 
 export function AppHeader({
@@ -36,7 +34,7 @@ export function ProjectHeaderLeft({ project }: { project: ProjectSummary }) {
       >
         {middleEllipsis(project.folderPath)}
       </span>
-      <FolderBadge status={project.folderStatus} />
+      <FolderStatusBadge projectId={project.id} status={project.folderStatus} />
     </>
   );
 }
@@ -65,7 +63,7 @@ export function TaskHeaderLeft({
           >
             {middleEllipsis(project.folderPath)}
           </span>
-          <FolderBadge status={project.folderStatus} />
+          <FolderStatusBadge projectId={project.id} status={project.folderStatus} />
         </>
       ) : (
         <span className="rounded-full bg-surface-tertiary px-2 py-0.5 text-caption text-ink-secondary">
@@ -73,15 +71,6 @@ export function TaskHeaderLeft({
         </span>
       )}
     </>
-  );
-}
-
-export function FolderBadge({ status }: { status: FolderStatus }) {
-  return (
-    <span className="flex shrink-0 items-center gap-1 text-caption text-ink-secondary">
-      <StatusDot status={status} />
-      {folderStatusLabel(status)}
-    </span>
   );
 }
 

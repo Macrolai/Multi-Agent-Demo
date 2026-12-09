@@ -6,6 +6,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import {
   CalendarIcon,
   ChevronRightIcon,
+  DotsIcon,
   FolderIcon,
   HomeIcon,
   PanelIcon,
@@ -14,7 +15,12 @@ import {
 } from "@/components/icons";
 import { IconButton } from "@/components/icon-button";
 import { NewProjectDialog } from "@/components/new-project-dialog";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { ProjectEditDialog } from "@/components/project-edit-dialog";
+import { ProjectRebindDialog } from "@/components/project-rebind-dialog";
 import { StatusDot } from "@/components/status-dot";
+import { TaskDrawer } from "@/components/task-drawer";
+import { showToast } from "@/components/toast";
 import { folderStatusLabel } from "@/lib/folder-status";
 import type { ProjectSummary } from "@/lib/projects";
 
@@ -36,6 +42,11 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [dialogOpen, setDialogOpen] = useState(false);
   const [creatingTaskFor, setCreatingTaskFor] = useState<string | null>(null);
+  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [editTarget, setEditTarget] = useState<SidebarProject | null>(null);
+  const [rebindTarget, setRebindTarget] = useState<SidebarProject | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SidebarProject | null>(null);
+  const [drawerTarget, setDrawerTarget] = useState<SidebarProject | null>(null);
 
   useEffect(() => {
     const match = pathname.match(/^\/projects\/([^/]+)/);
@@ -48,6 +59,23 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
       });
     }
   }, [pathname]);
+
+  useEffect(() => {
+    if (!menuFor) return;
+    function onPointerDown(event: MouseEvent) {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest("[data-project-menu]")) setMenuFor(null);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setMenuFor(null);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuFor]);
 
   function toggleProject(projectId: string) {
     setExpanded((previous) => {
@@ -78,6 +106,36 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
       router.refresh();
     } finally {
       setCreatingTaskFor(null);
+    }
+  }
+
+  async function openInFileManager(project: SidebarProject) {
+    setMenuFor(null);
+    try {
+      const response = await fetch("/api/runtime/folders/open", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: project.folderPath }),
+      });
+      if (!response.ok) showToast("无法打开文件夹，请确认路径仍然存在");
+    } catch {
+      showToast("无法打开文件夹");
+    }
+  }
+
+  async function deleteSelectedProject(): Promise<string | null> {
+    if (!deleteTarget) return "项目不存在";
+    try {
+      const response = await fetch(`/api/projects/${deleteTarget.id}`, { method: "DELETE" });
+      const payload = await response.json();
+      if (!response.ok) return payload?.error?.message ?? "删除失败";
+      showToast("项目已删除，文件夹内容已保留");
+      setDeleteTarget(null);
+      router.push("/");
+      router.refresh();
+      return null;
+    } catch {
+      return "删除失败，请重试";
     }
   }
 
@@ -160,6 +218,7 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                       className={`group/row relative flex h-8 items-center rounded-m pr-1 text-small transition-colors duration-120 hover:bg-hover ${
                         active ? "bg-brand-tint8" : ""
                       }`}
+                      data-project-menu={menuFor === project.id ? "open" : undefined}
                     >
                       {active ? (
                         <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-brand" />
@@ -215,7 +274,55 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                           >
                             <PlusIcon size={14} />
                           </IconButton>
+                          <IconButton
+                            label={`项目操作「${project.name}」`}
+                            size="sm"
+                            onClick={() =>
+                              setMenuFor((current) =>
+                                current === project.id ? null : project.id,
+                              )
+                            }
+                          >
+                            <DotsIcon size={14} />
+                          </IconButton>
                         </span>
+                      ) : null}
+
+                      {menuFor === project.id && !collapsed ? (
+                        <div
+                          role="menu"
+                          aria-label={`项目操作「${project.name}」`}
+                          className="absolute right-1 top-7 z-50 w-56 rounded-l bg-surface-elevated p-1 shadow-pop animate-enter"
+                        >
+                          <MenuItem
+                            onClick={() => {
+                              setMenuFor(null);
+                              setEditTarget(project);
+                            }}
+                          >
+                            编辑项目
+                          </MenuItem>
+                          <MenuItem
+                            onClick={() => {
+                              setMenuFor(null);
+                              setRebindTarget(project);
+                            }}
+                          >
+                            重新绑定文件夹
+                          </MenuItem>
+                          <MenuItem onClick={() => void openInFileManager(project)}>
+                            在文件管理器中打开
+                          </MenuItem>
+                          <MenuItem
+                            danger
+                            onClick={() => {
+                              setMenuFor(null);
+                              setDeleteTarget(project);
+                            }}
+                          >
+                            删除项目
+                          </MenuItem>
+                        </div>
                       ) : null}
                     </div>
 
@@ -246,6 +353,17 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
                             );
                           })
                         )}
+                        {project.taskCount > project.tasks.length ? (
+                          <li>
+                            <button
+                              type="button"
+                              onClick={() => setDrawerTarget(project)}
+                              className="flex h-7 w-full items-center rounded-m px-2 text-caption text-ink-tertiary transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+                            >
+                              查看全部
+                            </button>
+                          </li>
+                        ) : null}
                       </ul>
                     ) : null}
                   </li>
@@ -275,7 +393,73 @@ export function Sidebar({ projects }: { projects: SidebarProject[] }) {
           router.refresh();
         }}
       />
+
+      <ProjectEditDialog
+        project={editTarget}
+        open={editTarget !== null}
+        onClose={() => setEditTarget(null)}
+        onSaved={() => {
+          setEditTarget(null);
+          router.refresh();
+        }}
+      />
+
+      <ProjectRebindDialog
+        project={rebindTarget}
+        open={rebindTarget !== null}
+        onClose={() => setRebindTarget(null)}
+        onRebound={() => {
+          setRebindTarget(null);
+          router.refresh();
+        }}
+      />
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={deleteTarget ? `删除项目「${deleteTarget.name}」？` : "删除项目"}
+        description={
+          deleteTarget ? (
+            <>
+              该项目下有 {deleteTarget.taskCount} 个任务。应用内记录会删除，
+              <strong className="font-medium text-ink-primary">文件夹内容不会被删除</strong>。
+            </>
+          ) : null
+        }
+        confirmLabel="删除项目"
+        destructive
+        onConfirm={deleteSelectedProject}
+        onClose={() => setDeleteTarget(null)}
+      />
+
+      <TaskDrawer
+        project={drawerTarget}
+        open={drawerTarget !== null}
+        onClose={() => setDrawerTarget(null)}
+      />
     </aside>
+  );
+}
+
+function MenuItem({
+  children,
+  onClick,
+  danger = false,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className={`flex h-8 w-full items-center rounded-m px-2.5 text-left text-small transition-colors duration-120 hover:bg-hover ${
+        danger ? "text-danger" : "text-ink-primary"
+      }`}
+    >
+      {children}
+    </button>
   );
 }
 

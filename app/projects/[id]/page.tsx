@@ -23,7 +23,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
   return (
     <>
       <AppHeader left={<ProjectHeaderLeft project={project} />} recent={recent} />
-      {usable ? null : <FolderBanner status={status} />}
+      {usable ? null : <FolderBanner project={project} />}
       <HomeStart
         project={{ id: project.id, name: project.name }}
         disabled={!usable}

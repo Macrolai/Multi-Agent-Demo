@@ -100,3 +100,21 @@ export function SearchIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function DotsIcon(props: IconProps) {
+  return (
+    <svg {...base(props)} stroke="none" fill="currentColor">
+      <circle cx="3.4" cy="8" r="1.1" />
+      <circle cx="8" cy="8" r="1.1" />
+      <circle cx="12.6" cy="8" r="1.1" />
+    </svg>
+  );
+}
+
+export function CloseIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="m4 4 8 8M12 4l-8 8" />
+    </svg>
+  );
+}

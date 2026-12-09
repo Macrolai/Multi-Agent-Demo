@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
 import "@/app/globals.css";
 import { Sidebar, type SidebarProject } from "@/components/sidebar";
+import { Toaster } from "@/components/toast";
 import { listConversations } from "@/lib/conversations";
 import { getDb } from "@/lib/db";
 import { listProjects } from "@/lib/projects";
@@ -52,6 +53,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <Sidebar projects={sidebarProjects} />
           <main className="flex min-w-0 flex-1 flex-col">{children}</main>
         </div>
+        <Toaster />
       </body>
     </html>
   );

@@ -40,7 +40,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
         recent={recent}
         currentId={conversation.id}
       />
-      {project && !usable ? <FolderBanner status={project.folderStatus} /> : null}
+      {project && !usable ? <FolderBanner project={project} /> : null}
 
       {messages.length === 0 ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
