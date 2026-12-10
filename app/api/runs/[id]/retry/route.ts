@@ -1,6 +1,7 @@
 import { getDb } from "@/lib/db";
 import { fail, ok } from "@/lib/http";
 import { createRun, executeRun, getRun, getRunDetail } from "@/lib/runs";
+import { RunQuotaExceededError } from "@/lib/tenants";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,11 +21,20 @@ export async function POST(
     )
     .get(id) as { id: string } | undefined;
   const triggerMessageId = original.triggerMessageId ?? legacyTrigger?.id ?? null;
-  const run = createRun(db, original.conversationId, original.userInput, {
-    triggerType: "user",
-    mode: original.mode,
-    triggerMessageId,
-  });
+  let run;
+  try {
+    run = createRun(db, original.conversationId, original.userInput, {
+      triggerType: "user",
+      mode: original.mode,
+      triggerMessageId,
+    });
+  } catch (error) {
+    // T2：重试入口与正常发送使用同一配额/预算检查，不再绕过。
+    if (error instanceof RunQuotaExceededError) {
+      return fail(error.code, error.message, error.status);
+    }
+    throw error;
+  }
   if (process.env.ATOMS_EXECUTOR_DISABLED !== "1") {
     void executeRun(db, run.id, { reuseContextFromRunId: id }).catch(() => {
       db.prepare("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?").run(

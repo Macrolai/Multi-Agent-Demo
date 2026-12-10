@@ -337,6 +337,35 @@ CREATE TABLE IF NOT EXISTS compensation_action (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_compensation_key ON compensation_action(idempotency_key);
 
+-- T2：每个 Task/Attempt 的隔离执行工作区（additive，可安全回滚删除）。
+-- 记录基线提交、负责人、创建时间与生命周期；工作区目录按 Attempt 唯一。
+CREATE TABLE IF NOT EXISTS task_workspace (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  attempt_id TEXT,
+  owner TEXT NOT NULL,
+  baseline_commit TEXT NOT NULL,
+  root_path TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  diff_text TEXT,
+  test_status TEXT NOT NULL DEFAULT 'not_run',
+  test_command TEXT,
+  test_exit_code INTEGER,
+  test_output TEXT,
+  review_decision TEXT NOT NULL DEFAULT 'pending',
+  reviewer TEXT,
+  review_note TEXT,
+  discard_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  released_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_workspace_path ON task_workspace(root_path);
+CREATE INDEX IF NOT EXISTS idx_task_workspace_run ON task_workspace(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_workspace_attempt ON task_workspace(attempt_id);
+
 CREATE TABLE IF NOT EXISTS schedule (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

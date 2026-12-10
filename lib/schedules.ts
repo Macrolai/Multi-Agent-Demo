@@ -7,6 +7,7 @@ import { nowIso } from "@/lib/db";
 import { allowedRootsFromEnv, verifyProjectFolder } from "@/lib/folders";
 import { folderStatusLabel } from "@/lib/folder-status";
 import { createRun, executeRun } from "@/lib/runs";
+import { RunQuotaExceededError } from "@/lib/tenants";
 
 export type ScheduleFrequency = "hourly" | "daily" | "weekly" | "cron";
 export type ScheduleMode = "direct" | "decompose";
@@ -443,11 +444,21 @@ export async function runSchedule(
     return finish("failed", null, null, conversation.code, conversation.message);
   }
 
-  const run = createRun(db, conversation.conversation.id, schedule.inputText, {
-    triggerType: "schedule",
-    triggerId: schedule.id,
-    mode: schedule.mode,
-  });
+  let run;
+  try {
+    run = createRun(db, conversation.conversation.id, schedule.inputText, {
+      triggerType: "schedule",
+      triggerId: schedule.id,
+      mode: schedule.mode,
+    });
+  } catch (error) {
+    // T2：定时任务与正常发送使用同一配额/预算检查；超限时不留下空会话。
+    if (error instanceof RunQuotaExceededError) {
+      db.prepare("DELETE FROM conversation WHERE id = ?").run(conversation.conversation.id);
+      return finish("failed", null, null, error.code, error.message);
+    }
+    throw error;
+  }
 
   let status: "succeeded" | "failed" = "succeeded";
   let errorMessage: string | null = null;

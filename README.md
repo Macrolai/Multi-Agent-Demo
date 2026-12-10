@@ -178,6 +178,13 @@ ATOMS_LLM_MODEL=deepseek-chat
 - **Prometheus / OTel**：`GET /api/runtime/metrics?format=prometheus` 输出 Prometheus 文本；Run 创建接受 W3C `traceparent` 并持久化 `trace_id`，`GET /api/runtime/trace/:runId` 提供单 Run trace 视图（Task/Attempt/决策/补偿/事件）。
 - **迁移/回滚**：阶段 4 仍为 additive（5 张新表 + 列）；`tests/phase4.test.ts` 覆盖旧库升级与删表回滚演练，运营/容量/人工决策见 `docs/phase4-operations.md`。
 
+### D16 执行隔离、配额入口一致性与基线清理（T2）
+
+- **隔离执行工作区**：新增 `lib/workspaces.ts` 与 `task_workspace` 表。每个 Attempt 使用唯一目录，记录基线提交（`git rev-parse HEAD`）、负责人、Task/Attempt、创建时间与生命周期（`active → committed → under_review → merged|discarded`）。不同 Agent/Task/Attempt 不会写入同一目录。
+- **完成流程**：任务产出先暂存到工作区，再按“产出提交 → 生成 diff → 执行测试 → 审查 → 合并或丢弃”推进；`mergeWorkspace` 要求测试通过且审查批准，丢弃只清理本工作区、不影响已合并产物。
+- **配额入口统一**：`createRun` 统一执行租户并发/预算检查并抛出 `RunQuotaExceededError`；正常发送、重试、定时任务三条创建 Run 的路径不再存在旁路（重试返回 429，定时任务记录失败且不留空会话）。恢复路径只接管已有 Run，不创建新 Run。
+- **迁移/回滚**：`task_workspace` 为新增表；工作区是隔离与审计设施，创建失败时降级为原有直接落盘，不阻塞执行主链路。详细设计、提交处置与验证记录见 `docs/t2-execution-isolation.md`。
+
 ### D11 上下文装配与审计（阶段 1）
 
 - 新增统一上下文装配器 `lib/context.ts`：附件与显式引用统一成带版本、来源 id、原始/实际字符数、截断标记的 sections。
@@ -239,9 +246,10 @@ ATOMS_LLM_MODEL=deepseek-chat
 
 ## 验收与验证
 
-- `npm test`：34 个文件 / **306 个测试通过**。
+- `npm test`：40 个文件 / **345 个测试通过**。
 - `npm run typecheck`：0；`npm run build`：0，无警告。
 - `npm run smoke`（真实服务）：项目→任务→Run→6 个产出→README→定时任务立即执行，全部通过。
+- T2 隔离与配额（`tests/t2-isolation.test.ts`）：两个 Agent 修改同一文件互不覆盖；工作区可追溯到基线提交/Task/Attempt/负责人；测试未通过不能合并；重试与定时任务在配额耗尽时统一拒绝；定时任务路径同样执行策略门禁；恢复扫描不新增 Run。详见 `docs/t2-execution-isolation.md`。
 - `npm run visual:check`：7 个视图（首页/项目/任务/定时任务 × 1440/375）哈希一致。
 - 真实运行 E2E（Chrome 无头 + Next 生产构建）：
   - D1/D2：项目创建、改名、重绑、目录异常横幅与恢复、删除留存。
@@ -287,15 +295,17 @@ ATOMS_LLM_MODEL=deepseek-chat
 ```text
 app/                 页面与 REST/SSE 路由
 components/          侧栏、Header、输入区、消息流、执行面板、抽屉、弹窗
-lib/                 领域：projects、folders、conversations、runs、artifacts、attachments、schedules、runtime
+lib/                 领域：projects、folders、conversations、runs、artifacts、attachments、schedules、workspaces、runtime
 tests/               Vitest（领域/API/组件）
-scripts/             seed / reset
+scripts/             seed / reset / smoke / pressure bench
+docs/                编排基线、阶段 4 运营说明、T2 执行隔离与配额说明
 data/                SQLite 与上传文件（gitignore）
 demo-workspace/      演示项目文件夹（gitignore）
 ```
 
 ## 偏差与剩余项
 
+- **T2 执行隔离**：工作区是“等价隔离工作区”（独立目录 + 基线提交 + 生命周期 + 显式合并），不是每次 Attempt 一个 git worktree；目录默认在系统临时目录，生产需设 `ATOMS_WORKSPACE_ROOT`。工作区“测试”步骤默认是产物内容校验（非空、≤2MB），不代表每个任务都跑全量测试。详见 `docs/t2-execution-isolation.md`。
 - **编排阶段 4**：计划版本/重规划、审批门禁、租户配额与成本、补偿、Prometheus 与 W3C trace 已落地；重规划为显式触发（未内建自动重规划），审批为单级人工决策，成本按字符估算，租户隔离目前覆盖 Run 与用量维度（登录仍为单账号）。Prometheus 为抓取端点、未内置 OTLP exporter。生产化人工事项见 `docs/phase4-operations.md`。
 - **恢复边界**：Checkpoint 仍落在任务边界，任务执行中途退出会按租约把 Attempt 记为 `lost` 并重试整项任务，不承诺工具级断点续跑；非幂等外部副作用需按 `side_effect_log` 人工确认。
 - **Agent 引擎**：通过 `lib/llm/` 接入 OpenAI-compatible Chat Completions；Macro 由 LLM 动态拆解并按需求分配任务。未配置 `ATOMS_LLM_API_KEY` / `ATOMS_LLM_BASE_URL` 或规划失败时，降级到 `lib/agents.ts` 的离线规则并在计划中明确标注；离线规则按固定角色顺序拆解，仅用于演示兜底。

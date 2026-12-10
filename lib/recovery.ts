@@ -11,6 +11,7 @@ import { deadLetterMessagesForTask } from "@/lib/mailbox";
 import { leaseExpiredFailure } from "@/lib/run-errors";
 import { appendEvent } from "@/lib/run-events";
 import { executeRun } from "@/lib/runs";
+import { discardWorkspacesForAttempt } from "@/lib/workspaces";
 
 export interface SweepResult {
   lost: TaskAttempt[];
@@ -42,6 +43,8 @@ export async function sweepOrchestration(
     });
     if (!result) continue;
     lost.push(result.attempt);
+    // T2：Worker 丢失时清理其未合并的隔离工作区，避免残留 active 工作区。
+    discardWorkspacesForAttempt(db, current.id, "attempt_lost");
     appendEvent(db, current.runId, "attempt.lost", {
       taskId: current.taskId,
       attemptId: current.id,

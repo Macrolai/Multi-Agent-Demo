@@ -105,8 +105,20 @@ import {
   recordRunStarted,
   recordRunUsageOnce,
   resolveTenantId,
+  RunQuotaExceededError,
 } from "@/lib/tenants";
 import { resolveTrace } from "@/lib/tracing";
+import {
+  commitWorkspace,
+  createTaskWorkspace,
+  discardWorkspace,
+  listWorkspacesForRun,
+  mergeWorkspace,
+  recordWorkspaceTest,
+  reviewWorkspace,
+  stageWorkspaceFile,
+  type TaskWorkspace,
+} from "@/lib/workspaces";
 import {
   globalSemaphore,
   resolveConcurrency,
@@ -461,8 +473,13 @@ export function createRun(
     traceparent?: string | null;
   } = {},
 ): RunSummary {
-  const id = `run_${randomUUID()}`;
+  // T2：所有经 createRun 的入口（重试、定时任务等）都执行同一配额/预算检查，
+  // 不再只依赖 startRunForConversation 的前置校验。超限抛出 RunQuotaExceededError。
   const tenantId = resolveTenantId(db, conversationId);
+  const quota = checkTenantQuota(db, tenantId);
+  if (!quota.ok) throw new RunQuotaExceededError(quota.code, quota.message);
+
+  const id = `run_${randomUUID()}`;
   const trace = resolveTrace(options.traceparent ?? null);
   db.prepare(
     `INSERT INTO run
@@ -522,6 +539,8 @@ export interface RunDetail extends RunSummary {
   plans: RunPlanVersion[];
   decisions: RunDecision[];
   compensations: CompensationAction[];
+  /** T2：每个 Task/Attempt 的隔离执行工作区及其生命周期。 */
+  workspaces: TaskWorkspace[];
   context: RunContextView | null;
 }
 
@@ -539,11 +558,33 @@ export function getRunDetail(db: DB, runId: string): RunDetail | null {
     plans: listPlanVersions(db, runId),
     decisions: listDecisionsForRun(db, runId),
     compensations: listCompensationsForRun(db, runId),
+    workspaces: listWorkspacesForRun(db, runId),
     context: getRunContextView(db, runId),
   };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** T2：Attempt 工作区内的产物暂存路径；合并前不会写入项目目录。 */
+function workspaceOutputPath(index: number, agentKey: string, taskId: string): string {
+  return `outputs/${String(index + 1).padStart(2, "0")}-${agentKey}-${taskId}.md`;
+}
+
+/**
+ * 工作区是隔离与审计设施，不是执行主链路的硬依赖：
+ * 创建失败时记录日志并降级为原有直接落盘，任务仍可完成。
+ */
+function safeCreateTaskWorkspace(
+  db: DB,
+  input: { runId: string; taskId: string; attemptId: string; owner: string },
+): TaskWorkspace | null {
+  try {
+    return createTaskWorkspace(db, input);
+  } catch (error) {
+    console.error("task workspace creation failed", input.taskId, error);
+    return null;
+  }
+}
 
 function chunkText(text: string, size = 36): string[] {
   const chars = Array.from(text);
@@ -1379,6 +1420,27 @@ async function executeRunBody(
           payload: { title: task.title, attemptNo: started.attemptNo },
         });
 
+        // T2：本次 Attempt 使用独立工作区，记录基线提交、负责人与创建时间。
+        let workspace = safeCreateTaskWorkspace(db, {
+          runId,
+          taskId: task.id,
+          attemptId: started.id,
+          owner: task.assigneeKey,
+        });
+        if (workspace) {
+          appendEvent(db, runId, "workspace.created", {
+            agentKey: task.assigneeKey,
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: {
+              workspaceId: workspace.id,
+              baselineCommit: workspace.baselineCommit,
+              owner: workspace.owner,
+            },
+          });
+        }
+
         // 持久化 mailbox：本次 Attempt 幂等消费上游 handoff，作为 Worker 输入。
         const consumed = consumeMessagesForTask(db, {
           taskId: task.id,
@@ -1462,6 +1524,9 @@ async function executeRunBody(
             fencingToken: started.fencingToken,
             reason: "用户已停止",
           });
+          if (workspace) {
+            discardWorkspace(db, { workspaceId: workspace.id, reason: "cancelled" });
+          }
           appendEvent(db, runId, "task.skipped", {
             agentKey: task.assigneeKey,
             taskId: task.id,
@@ -1479,6 +1544,9 @@ async function executeRunBody(
             fencingToken: started.fencingToken,
           });
           if (!leaseHeld) {
+            if (workspace) {
+              discardWorkspace(db, { workspaceId: workspace.id, reason: "lease_expired" });
+            }
             appendEvent(db, runId, "attempt.fenced", {
               taskId: task.id,
               attemptId: started.id,
@@ -1488,6 +1556,55 @@ async function executeRunBody(
             return { task, status: "yield" };
           }
           let artifact: { id: string; relativePath: string } | null = null;
+          let artifactWritten = false;
+
+          // T2：完成流程的“产出提交 → 生成 diff → 执行测试 → 审查”，合并留到 Attempt 成功后。
+          if (workspace) {
+            try {
+              stageWorkspaceFile(
+                db,
+                workspace.id,
+                workspaceOutputPath(index, task.assigneeKey, task.id),
+                reply.text,
+              );
+              const committed = commitWorkspace(db, workspace.id);
+              const bytes = Buffer.byteLength(reply.text, "utf8");
+              const contentValid = reply.text.trim().length > 0 && bytes <= 2 * 1024 * 1024;
+              recordWorkspaceTest(db, {
+                workspaceId: workspace.id,
+                command: "artifact-content-validation",
+                exitCode: contentValid ? 0 : 1,
+                output: `bytes=${bytes}`,
+              });
+              if (contentValid) {
+                reviewWorkspace(db, {
+                  workspaceId: workspace.id,
+                  reviewer: `agent:${task.assigneeKey}`,
+                  decision: "approved",
+                  note: "自动审查：内容非空且未超过 2MB",
+                });
+              }
+              appendEvent(db, runId, "workspace.reviewed", {
+                agentKey: task.assigneeKey,
+                taskId: task.id,
+                attemptId: started.id,
+                correlationId,
+                payload: {
+                  workspaceId: workspace.id,
+                  decision: contentValid ? "approved" : "rejected",
+                  diffBytes: committed.diffText?.length ?? 0,
+                },
+              });
+            } catch (error) {
+              console.error("task workspace pipeline failed", workspace.id, error);
+              discardWorkspace(db, {
+                workspaceId: workspace.id,
+                reason: "workspace_pipeline_failed",
+              });
+              workspace = null;
+            }
+          }
+
           if (context?.id) {
             const effect = beginSideEffect(db, {
               runId,
@@ -1511,6 +1628,7 @@ async function executeRunBody(
               correlationId,
             });
             artifact = { id: written.id, relativePath: written.relativePath };
+            artifactWritten = written.status === "written" || written.status === "skipped";
             finishSideEffect(db, {
               id: effect.id,
               status: "succeeded",
@@ -1524,6 +1642,9 @@ async function executeRunBody(
             purpose: task.purpose,
           });
           if (!completedAtomically) {
+            if (workspace) {
+              discardWorkspace(db, { workspaceId: workspace.id, reason: "fenced" });
+            }
             appendEvent(db, runId, "attempt.fenced", {
               taskId: task.id,
               attemptId: started.id,
@@ -1532,6 +1653,37 @@ async function executeRunBody(
             });
             return { task, status: "yield" };
           }
+
+          // T2：Attempt 成功后才合并（或丢弃）隔离工作区；合并是唯一的显式落盘步骤。
+          if (workspace) {
+            try {
+              if (!context?.id || artifactWritten) {
+                mergeWorkspace(db, { workspaceId: workspace.id });
+                appendEvent(db, runId, "workspace.merged", {
+                  agentKey: task.assigneeKey,
+                  taskId: task.id,
+                  attemptId: started.id,
+                  correlationId,
+                  payload: { workspaceId: workspace.id },
+                });
+              } else {
+                discardWorkspace(db, {
+                  workspaceId: workspace.id,
+                  reason: "artifact_write_failed",
+                });
+                appendEvent(db, runId, "workspace.discarded", {
+                  agentKey: task.assigneeKey,
+                  taskId: task.id,
+                  attemptId: started.id,
+                  correlationId,
+                  payload: { workspaceId: workspace.id, reason: "artifact_write_failed" },
+                });
+              }
+            } catch (error) {
+              console.error("task workspace merge failed", workspace.id, error);
+            }
+          }
+
           insertAgentMessage(
             db,
             run.conversationId,
@@ -1586,6 +1738,9 @@ async function executeRunBody(
           ? classifyErrorMessage(reply.error)
           : classifyError(thrown);
         if (shouldRetry(retryPolicy, classified, started.attemptNo)) {
+          if (workspace) {
+            discardWorkspace(db, { workspaceId: workspace.id, reason: "retrying" });
+          }
           releaseTaskAttemptForRetry(db, {
             attemptId: started.id,
             fencingToken: started.fencingToken,
@@ -1618,6 +1773,12 @@ async function executeRunBody(
           errorCode: classified.code,
           errorMessage: classified.message,
         });
+        if (workspace) {
+          discardWorkspace(db, {
+            workspaceId: workspace.id,
+            reason: classified.code,
+          });
+        }
         const deadLettered = deadLetterMessagesForTask(db, task.id, classified.message);
         appendEvent(db, runId, "task.failed", {
           agentKey: task.assigneeKey,

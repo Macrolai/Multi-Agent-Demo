@@ -169,6 +169,22 @@ export type QuotaCheck =
   | { ok: true }
   | { ok: false; code: "quota_concurrent" | "budget_exceeded"; message: string };
 
+/**
+ * T2：统一的 Run 创建配额错误。所有创建 Run 的入口（正常发送、重试、定时任务）
+ * 在配额/预算耗尽时抛出同一类型，调用方据此返回 429 或记录失败，避免旁路。
+ */
+export class RunQuotaExceededError extends Error {
+  readonly code: "quota_concurrent" | "budget_exceeded";
+  readonly status = 429;
+
+  constructor(code: "quota_concurrent" | "budget_exceeded", message: string) {
+    super(message);
+    this.name = "RunQuotaExceededError";
+    this.code = code;
+  }
+}
+
+
 /** Run 创建前的配额检查：并发 Run 数与当月预算。 */
 export function checkTenantQuota(
   db: DB,

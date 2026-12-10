@@ -11,7 +11,7 @@
 | 有界重规划 | `ATOMS_MAX_PLAN_VERSIONS`、`POST /api/runs/:id/replan` | 超过版本上限返回 `plan_version_limit`；重规划后 Run 从新计划继续执行 |
 | waiting_input 审批 | `run_decision`、`requestApproval`、`decideRun`、`POST /api/runs/:id/decisions/:id` | 需要审批的任务在创建 Attempt 前暂停；批准后继续；拒绝后任务以 `policy` 失败 |
 | 策略门禁 | `lib/policy.ts`、`ATOMS_POLICY_DENY_AGENTS`、`ATOMS_POLICY_REQUIRE_APPROVAL` | 拒绝的任务不创建 Attempt；审批任务进入 waiting_input |
-| 租户配额/成本 | `tenant`、`tenant_usage`、`run.tenant_id`、`checkTenantQuota` | 并发上限/月度预算耗尽时 `startRunForConversation` 返回 429 且不写用户消息；终态一次性记账 |
+| 租户配额/成本 | `tenant`、`tenant_usage`、`run.tenant_id`、`checkTenantQuota` | 正常发送在写用户消息前返回 429；`createRun`（重试/定时任务）统一抛出 `RunQuotaExceededError`（T2 修复旁路）；终态一次性记账 |
 | 数据隔离 | `project.tenant_id` → `run.tenant_id`、租户维度用量 | Run 的 tenant 来自项目；用量按租户隔离；API 返回 `tenantId` |
 | 补偿工作流 | `compensation_action`、`enqueueArtifactCompensations`、`runCompensations` | 失败任务的产物登记补偿并标记 `skipped`，不删除用户文件；重复执行幂等 |
 | Prometheus | `metricsToPrometheus`、`GET /api/runtime/metrics?format=prometheus` | 文本暴露 runs/tasks/attempts/mailbox/告警等指标 |
