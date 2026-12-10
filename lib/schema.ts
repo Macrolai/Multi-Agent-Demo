@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS run (
   plan_version INTEGER NOT NULL DEFAULT 1,
   trace_id TEXT,
   usage_recorded INTEGER NOT NULL DEFAULT 0,
+  -- T4：完成门禁的人工验收状态。
+  acceptance_status TEXT NOT NULL DEFAULT 'pending',
   started_at TEXT,
   finished_at TEXT
 );
@@ -148,6 +150,8 @@ CREATE TABLE IF NOT EXISTS task (
   expected_artifacts TEXT NOT NULL DEFAULT '[]',
   failure_takeover_key TEXT,
   timeout_ms INTEGER NOT NULL DEFAULT 600000,
+  -- T4：任务完成门禁结果（pending / ready / blocked）。
+  acceptance_status TEXT NOT NULL DEFAULT 'pending',
   error_class TEXT,
   error_message TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
@@ -365,6 +369,36 @@ CREATE TABLE IF NOT EXISTS task_workspace (
   updated_at TEXT NOT NULL,
   released_at TEXT
 );
+
+-- T4：统一证据账本（additive，可安全回滚删除）。
+-- 每条证据只追加、不覆盖；content_digest 为 content 的 sha256，可在重启后校验。
+CREATE TABLE IF NOT EXISTS evidence_record (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES task(id) ON DELETE CASCADE,
+  attempt_id TEXT,
+  kind TEXT NOT NULL,
+  source_level TEXT NOT NULL,
+  result TEXT NOT NULL DEFAULT 'info',
+  collector TEXT NOT NULL,
+  command TEXT,
+  exit_code INTEGER,
+  summary TEXT,
+  content TEXT,
+  content_digest TEXT NOT NULL,
+  uri TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  evidence_key TEXT,
+  correlation_id TEXT,
+  collected_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_key
+  ON evidence_record(evidence_key) WHERE evidence_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_evidence_run ON evidence_record(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_evidence_task ON evidence_record(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_evidence_attempt ON evidence_record(attempt_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_workspace_path ON task_workspace(root_path);
 CREATE INDEX IF NOT EXISTS idx_task_workspace_run ON task_workspace(run_id, created_at);

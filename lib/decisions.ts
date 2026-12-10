@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
+import { recordEvidence } from "@/lib/evidence";
 import { appendEvent } from "@/lib/run-events";
 import { tableExists } from "@/lib/snapshots";
 
@@ -199,5 +200,33 @@ export function decideRun(
     });
     return { ok: true, decision: getDecision(db, decisionId)! };
   });
-  return decide.immediate();
+  const result = decide.immediate();
+  if (result.ok) {
+    // T4：审批是证据账本中的事实；原始决策行保持不可变。
+    const decision = result.decision;
+    try {
+      recordEvidence(db, {
+        runId: decision.runId,
+        taskId: decision.taskId,
+        kind: "approval",
+        sourceLevel: "platform_fact",
+        result: decision.status === "approved" ? "passed" : "failed",
+        collector: `human:${decision.decidedBy ?? "human"}`,
+        summary: decision.question,
+        content: JSON.stringify({
+          decisionId: decision.id,
+          status: decision.status,
+          decidedBy: decision.decidedBy,
+          note: decision.note,
+        }),
+        uri: `decision:${decision.id}`,
+        evidenceKey: `decision:${decision.id}`,
+        metadata: { kind: decision.kind, decidedAt: decision.decidedAt },
+      });
+    } catch (error) {
+      // 审批已落库；证据写入失败只会让门禁保持 blocked，不改变决策结果。
+      console.error("approval evidence recording failed", decision.id, error);
+    }
+  }
+  return result;
 }

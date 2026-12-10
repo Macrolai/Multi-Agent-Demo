@@ -116,6 +116,15 @@ import {
 } from "@/lib/tenants";
 import { resolveTrace } from "@/lib/tracing";
 import {
+  applyRunAcceptanceGate,
+  applyTaskAcceptanceGate,
+  listEvidenceForRun,
+  recordEvidence,
+  type EvidenceRecord,
+  type RunAcceptanceStatus,
+  type TaskAcceptanceStatus,
+} from "@/lib/evidence";
+import {
   commitWorkspace,
   createTaskWorkspace,
   discardWorkspace,
@@ -167,6 +176,8 @@ export interface RunSummary {
   userInput: string;
   mode: string;
   status: RunStatus;
+  /** T4：完成门禁的人工验收状态（与执行状态分离）。 */
+  acceptanceStatus: RunAcceptanceStatus;
   cancelRequested: boolean;
   artifactWriteStatus: string | null;
   planSource: string | null;
@@ -199,6 +210,8 @@ export interface RunTask {
   /** 阶段 4：计划版本与审批标记。 */
   planVersion: number;
   requiresApproval: boolean;
+  /** T4：任务完成门禁结果。 */
+  acceptanceStatus: TaskAcceptanceStatus;
   /** 阶段 2：DAG 就绪状态。todo 且依赖全部成功时为 true。 */
   ready: boolean;
   /** 尚未满足的前置任务 id，用于页面展示“等待依赖”。 */
@@ -219,6 +232,7 @@ interface RunRow {
   user_input: string;
   mode: string;
   status: RunStatus;
+  acceptance_status: string | null;
   cancel_requested: number;
   artifact_write_status: string | null;
   plan_source: string | null;
@@ -246,6 +260,7 @@ interface TaskRow {
   purpose: string | null;
   plan_version: number;
   requires_approval: number;
+  acceptance_status: string | null;
   error_class: string | null;
   error_message: string | null;
   sort_order: number;
@@ -264,6 +279,7 @@ export function toRun(row: RunRow): RunSummary {
     userInput: row.user_input,
     mode: row.mode,
     status: row.status,
+    acceptanceStatus: (row.acceptance_status ?? "pending") as RunAcceptanceStatus,
     cancelRequested: row.cancel_requested === 1,
     artifactWriteStatus: row.artifact_write_status,
     planSource: row.plan_source,
@@ -293,6 +309,7 @@ function toTask(row: TaskRow): RunTask {
     purpose: row.purpose,
     planVersion: row.plan_version,
     requiresApproval: row.requires_approval === 1,
+    acceptanceStatus: (row.acceptance_status ?? "pending") as TaskAcceptanceStatus,
     errorClass: row.error_class,
     errorMessage: row.error_message,
     ready: row.status === "todo",
@@ -461,6 +478,7 @@ export function startRunForConversation(
           "executor crashed",
           runId,
         );
+        applyRunAcceptanceGate(db, runId);
       } catch {
         // ignore secondary failure
       }
@@ -558,6 +576,8 @@ export interface RunDetail extends RunSummary {
   compensations: CompensationAction[];
   /** T2：每个 Task/Attempt 的隔离执行工作区及其生命周期。 */
   workspaces: TaskWorkspace[];
+  /** T4：统一证据账本（只追加，不覆盖）。 */
+  evidence: EvidenceRecord[];
   context: RunContextView | null;
 }
 
@@ -576,6 +596,7 @@ export function getRunDetail(db: DB, runId: string): RunDetail | null {
     decisions: listDecisionsForRun(db, runId),
     compensations: listCompensationsForRun(db, runId),
     workspaces: listWorkspacesForRun(db, runId),
+    evidence: listEvidenceForRun(db, runId),
     context: getRunContextView(db, runId),
   };
 }
@@ -1094,6 +1115,7 @@ async function executeRunBody(
         payload: { text: reply.text, thinking: reply.thinking },
       });
       setRunStatus(db, runId, "done");
+      applyRunAcceptanceGate(db, runId);
       appendEvent(db, runId, "run.completed", {
         payload: { summary: reply.text, thinking: reply.thinking },
       });
@@ -1120,6 +1142,7 @@ async function executeRunBody(
           payload: { code: error.code, issues: error.issues },
         });
         setRunStatus(db, runId, "failed", error.message);
+        applyRunAcceptanceGate(db, runId);
         appendEvent(db, runId, "run.failed", {
           payload: { error_code: error.code, issues: error.issues },
         });
@@ -1231,6 +1254,7 @@ async function executeRunBody(
     }
     await persistRunArtifacts(db, runId, context?.id ?? null);
     setRunStatus(db, runId, "cancelled");
+    applyRunAcceptanceGate(db, runId);
     appendEvent(db, runId, "run.cancelled", { payload: { summary, thinking } });
     db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
       nowIso(),
@@ -1290,6 +1314,7 @@ async function executeRunBody(
       },
     });
     setRunStatus(db, runId, "failed", errorCode);
+    applyRunAcceptanceGate(db, runId);
     appendEvent(db, runId, "run.failed", {
       payload: {
         summary,
@@ -1660,8 +1685,18 @@ async function executeRunBody(
             });
             return { task, status: "yield" };
           }
-          let artifact: { id: string; relativePath: string } | null = null;
+          let artifact: { id: string; relativePath: string; contentHash: string } | null = null;
           let artifactWritten = false;
+          // T4：记录工作区的基线提交、diff 与测试事实，作为 platform_fact 证据。
+          let workspaceEvidence: {
+            workspaceId: string;
+            baselineCommit: string;
+            diffText: string | null;
+            testCommand: string | null;
+            testExitCode: number | null;
+            testOutput: string | null;
+            testStatus: string;
+          } | null = null;
 
           // T2：完成流程的“产出提交 → 生成 diff → 执行测试 → 审查”，合并留到 Attempt 成功后。
           if (workspace) {
@@ -1675,7 +1710,7 @@ async function executeRunBody(
               const committed = commitWorkspace(db, workspace.id);
               const bytes = Buffer.byteLength(reply.text, "utf8");
               const contentValid = reply.text.trim().length > 0 && bytes <= 2 * 1024 * 1024;
-              recordWorkspaceTest(db, {
+              const tested = recordWorkspaceTest(db, {
                 workspaceId: workspace.id,
                 command: "artifact-content-validation",
                 exitCode: contentValid ? 0 : 1,
@@ -1689,6 +1724,15 @@ async function executeRunBody(
                   note: "自动审查：内容非空且未超过 2MB",
                 });
               }
+              workspaceEvidence = {
+                workspaceId: workspace.id,
+                baselineCommit: workspace.baselineCommit,
+                diffText: committed.diffText,
+                testCommand: tested.testCommand,
+                testExitCode: tested.testExitCode,
+                testOutput: tested.testOutput,
+                testStatus: tested.testStatus,
+              };
               appendEvent(db, runId, "workspace.reviewed", {
                 agentKey: task.assigneeKey,
                 taskId: task.id,
@@ -1732,7 +1776,11 @@ async function executeRunBody(
               attemptId: started.id,
               correlationId,
             });
-            artifact = { id: written.id, relativePath: written.relativePath };
+            artifact = {
+              id: written.id,
+              relativePath: written.relativePath,
+              contentHash: written.contentHash,
+            };
             artifactWritten = written.status === "written" || written.status === "skipped";
             finishSideEffect(db, {
               id: effect.id,
@@ -1740,6 +1788,74 @@ async function executeRunBody(
               detail: { contentHash: digestText(reply.text) },
             });
           }
+          // T4：先记录平台事实证据，再完成 Attempt；进程在此前后重启都不会丢失证据关联。
+          if (workspaceEvidence) {
+            const evidenceBase = {
+              runId,
+              taskId: task.id,
+              attemptId: started.id,
+              collector: started.workerId,
+              correlationId,
+            };
+            recordEvidence(db, {
+              ...evidenceBase,
+              kind: "commit",
+              sourceLevel: "platform_fact",
+              result: "info",
+              summary: "隔离工作区的基线提交",
+              content: workspaceEvidence.baselineCommit,
+              uri: `git:${workspaceEvidence.baselineCommit}`,
+              evidenceKey: `${started.id}:workspace:commit`,
+              metadata: { workspaceId: workspaceEvidence.workspaceId },
+            });
+            recordEvidence(db, {
+              ...evidenceBase,
+              kind: "diff",
+              sourceLevel: "platform_fact",
+              result: "info",
+              summary: "隔离工作区生成的 diff",
+              content: workspaceEvidence.diffText ?? "",
+              uri: `workspace:${workspaceEvidence.workspaceId}`,
+              evidenceKey: `${started.id}:workspace:diff`,
+              metadata: {
+                workspaceId: workspaceEvidence.workspaceId,
+                diffBytes: workspaceEvidence.diffText?.length ?? 0,
+              },
+            });
+            recordEvidence(db, {
+              ...evidenceBase,
+              kind: "test_output",
+              sourceLevel: "platform_fact",
+              result: workspaceEvidence.testStatus === "passed" ? "passed" : "failed",
+              command: workspaceEvidence.testCommand,
+              exitCode: workspaceEvidence.testExitCode,
+              summary: "工作区产物验证命令的实际输出",
+              content: workspaceEvidence.testOutput ?? "",
+              evidenceKey: `${started.id}:workspace:test`,
+              metadata: { workspaceId: workspaceEvidence.workspaceId },
+            });
+          }
+          if (artifact) {
+            recordEvidence(db, {
+              runId,
+              taskId: task.id,
+              attemptId: started.id,
+              kind: "artifact",
+              sourceLevel: "platform_fact",
+              result: artifactWritten ? "passed" : "failed",
+              collector: started.workerId,
+              summary: `交付产物写入：${task.purpose ?? task.title}`,
+              content: reply.text,
+              uri: artifact.relativePath,
+              correlationId,
+              evidenceKey: `${started.id}:artifact`,
+              metadata: {
+                artifactId: artifact.id,
+                relativePath: artifact.relativePath,
+                artifactContentHash: artifact.contentHash,
+              },            });
+          }
+
           const completedAtomically = completeTaskAttempt(db, {
             attemptId: started.id,
             fencingToken: started.fencingToken,
@@ -1788,6 +1904,23 @@ async function executeRunBody(
               console.error("task workspace merge failed", workspace.id, error);
             }
           }
+
+          // T4：Agent 的完成声明本身只是 agent_claim；它不能单独满足完成门禁。
+          recordEvidence(db, {
+            runId,
+            taskId: task.id,
+            attemptId: started.id,
+            kind: "claim",
+            sourceLevel: "agent_claim",
+            result: "passed",
+            collector: `agent:${task.assigneeKey}`,
+            summary: `Agent 声称任务完成：${task.title}`,
+            content: reply.text,
+            correlationId,
+            evidenceKey: `${started.id}:claim`,
+            metadata: { acceptanceCriteria: task.acceptanceCriteria },
+          });
+          applyTaskAcceptanceGate(db, task.id);
 
           insertAgentMessage(
             db,
@@ -2068,6 +2201,7 @@ async function executeRunBody(
   }
   await persistRunArtifacts(db, runId, context?.id ?? null);
   setRunStatus(db, runId, "done");
+  applyRunAcceptanceGate(db, runId);
   appendEvent(db, runId, "run.completed", { payload: { summary, thinking } });
   db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
     nowIso(),

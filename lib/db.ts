@@ -54,6 +54,9 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   ensureColumn(db, "task", "expected_artifacts", "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, "task", "failure_takeover_key", "TEXT");
   ensureColumn(db, "task", "timeout_ms", "INTEGER NOT NULL DEFAULT 600000");
+  // T4：统一证据账本与完成门禁（additive）；历史 Run 保持 pending，不批量回填。
+  ensureColumn(db, "run", "acceptance_status", "TEXT NOT NULL DEFAULT 'pending'");
+  ensureColumn(db, "task", "acceptance_status", "TEXT NOT NULL DEFAULT 'pending'");
   backfillTaskEnvelopes(db);
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_run_event_attempt ON run_event(attempt_id)",
