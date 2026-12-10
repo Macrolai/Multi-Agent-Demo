@@ -239,7 +239,7 @@ export function claimTaskAttempt(db: DB, input: ClaimAttemptInput): TaskAttempt 
     );
     return getAttempt(db, attemptId);
   });
-  return claim();
+  return claim.immediate();
 }
 
 export function beginTaskAttempt(
@@ -322,7 +322,7 @@ export function completeTaskAttempt(db: DB, input: CompleteAttemptInput): boolea
     });
     return true;
   });
-  return complete();
+  return complete.immediate();
 }
 
 export interface FailAttemptInput {
@@ -365,7 +365,7 @@ export function failTaskAttempt(db: DB, input: FailAttemptInput): boolean {
     if (task.changes !== 1) throw new Error("task failure lost its row");
     return true;
   });
-  return fail();
+  return fail.immediate();
 }
 
 /** 可重试失败：Attempt 记为失败，Task 回到 todo 等待下一次领取。 */
@@ -398,7 +398,7 @@ export function releaseTaskAttemptForRetry(db: DB, input: FailAttemptInput): boo
     if (task.changes !== 1) throw new Error("task retry lost its row");
     return true;
   });
-  return release();
+  return release.immediate();
 }
 
 /** 取消：Attempt 记为 cancelled，Task 记为 skipped。 */
@@ -422,7 +422,7 @@ export function cancelTaskAttempt(
     ).run(attempt.taskId);
     return true;
   });
-  return cancel();
+  return cancel.immediate();
 }
 
 /** 租约过期：Attempt 记为 lost；有剩余预算时 Task 回到 todo，否则失败。 */
@@ -453,7 +453,7 @@ export function loseTaskAttempt(
     ).run(input.errorClass, input.errorMessage, attempt.taskId);
     return { attempt: getAttempt(db, input.attemptId)!, retry };
   });
-  return lose();
+  return lose.immediate();
 }
 
 export interface RecoveredAttempt {
@@ -708,7 +708,7 @@ export function acquireRunLease(
     );
     return "acquired" as const;
   });
-  return acquire();
+  return acquire.immediate();
 }
 
 export function renewRunLease(

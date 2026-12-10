@@ -228,6 +228,34 @@ CREATE TABLE IF NOT EXISTS agent_message_delivery (
   PRIMARY KEY (message_id, consumer_id)
 );
 
+-- 阶段 3：快照与事件归档（additive，可安全回滚删除）。
+CREATE TABLE IF NOT EXISTS run_snapshot (
+  run_id TEXT PRIMARY KEY REFERENCES run(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL,
+  tasks_json TEXT NOT NULL DEFAULT '[]',
+  attempts_json TEXT NOT NULL DEFAULT '[]',
+  messages_json TEXT NOT NULL DEFAULT '{}',
+  metrics_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_event_archive (
+  seq INTEGER PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  agent_key TEXT,
+  task_id TEXT,
+  attempt_id TEXT,
+  correlation_id TEXT,
+  payload_json TEXT,
+  created_at TEXT NOT NULL,
+  archived_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_event_archive_run ON run_event_archive(run_id, seq);
+
 CREATE TABLE IF NOT EXISTS schedule (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

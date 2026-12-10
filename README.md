@@ -7,7 +7,7 @@ Atoms 风格的多 Agent 协作工作台 Demo。按 `atoms-mvp-demo-plan-v3.0.md
 - Next.js 16（App Router）+ React 19 + TypeScript
 - Tailwind CSS 3；设计令牌以 CSS 变量挂在 `:root`（`app/globals.css`），映射到 Tailwind theme
 - SQLite（better-sqlite3，WAL）；方案 §10 全量表
-- Vitest + Testing Library（314 个测试）
+- Vitest + Testing Library（325 个测试）
 - SSE 实时事件；单进程 Orchestrator、Run/Attempt 租约、DAG 并发池与定时器（Demo 级）
 
 ## 启动
@@ -24,6 +24,7 @@ npm run dev            # http://localhost:3000
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run build` | 生产构建（Turbopack） |
 | `npm run seed` / `npm run demo:reset` | 开发用演示数据 / 重置本地 SQLite（不删项目文件夹） |
+| `npm run bench:pressure` | SQLite 多 Worker 写竞争压力基线（结果写入 `docs/orchestration-baseline.md`） |
 
 环境变量：`ATOMS_DB_PATH`（默认 `./data/atoms.db`）、`ATOMS_ALLOWED_ROOTS`（默认用户主目录，逗号分隔）、`ATOMS_UPLOADS_DIR`（默认 `./data/uploads`）、`ATOMS_EXECUTOR_DISABLED`（测试用）。
 
@@ -42,6 +43,7 @@ npm run dev            # http://localhost:3000
 | `ATOMS_ORCHESTRATOR_CONCURRENCY` | `1` | 进程内全局并发任务上限（1–8）；设为 >1 开启 DAG 并发 |
 | `ATOMS_RUN_CONCURRENCY` | `2` | 单个 Run 的并发任务上限（不超过全局上限） |
 | `ATOMS_AGENT_CONCURRENCY` | `1` | 单个 Agent 的并发任务上限（1–8） |
+| `ATOMS_EVENT_RETENTION_DAYS` | 关闭 | 设为正整数后，调度器 tick 将更早的 `run_event` 归档到 `run_event_archive` |
 | `ATOMS_CONTEXT_TRANSITIVE_REFS` | 关闭 | 设为 `1` 启用最多 1 层的消息传递引用展开 |
 
 唯一 LLM 接入方式是 **OpenAI-compatible Chat Completions**：向 `{BASE_URL}/chat/completions` 发起流式 SSE 请求，正文读取 `choices[].delta.content`，思考读取 `reasoning_content` / `reasoning` / `thinking`（没有这些字段时留空）。请求会带上稳定的 `x-opencode-session`（取当前会话 ID），兼容 OpenCode Go 等要求会话路由头的网关；普通兼容服务会忽略该头。
@@ -152,6 +154,16 @@ ATOMS_LLM_MODEL=deepseek-chat
 - **幂等与死信**：handoff 以 correlation id 唯一，完成回调重放不会产生重复消息；任务成功确认（acknowledged）其输入消息，任务终态失败时将未确认消息标记 `dead_letter` 并记录原因，时间线展示 `message.handoff` / `message.consumed` / `message.acknowledged` / `message.dead_letter`。
 - **API**：`GET /api/runs/:id` 的 detail 新增 `messages`，并保留 `attempts` / `checkpoints`；Task 新增 `ready` / `blockedBy` / `attemptCount`，现有字段兼容。
 - **迁移**：新增 `agent_message`、`agent_message_delivery` 两表；`run` 的编排租约字段通过 `ensureColumn` 增量添加，旧库启动自动升级。
+
+### D14 压力基线、执行边界与可观测性（编排阶段 3）
+
+- **SQLite 压力基线**：新增 `npm run bench:pressure`（多进程竞争同一 WAL 库，覆盖领取/完成与事件追加写），结果与取舍见 `docs/orchestration-baseline.md`。1–8 个竞争 Worker 下领取 p95 ≤0.9ms、完成写 p95 ~1–42ms、无 `SQLITE_BUSY`；deferred 事务在 4 Worker 下约 45% 领取遇到 BUSY。结论：**当前规模继续使用 SQLite**，并给出 PostgreSQL/队列的升级阈值（持续 >4 Worker 且完成写 p95 >100ms、需要跨实例全局配额、事件写 >5,000/s 等）。
+- **写事务修正**：领取、完成/失败、租约、mailbox、快照相关写事务统一使用 `BEGIN IMMEDIATE`，以 `busy_timeout` 串行化写锁，消除 deferred 升级锁导致的 BUSY 重试。
+- **执行/控制边界**：新增 `lib/execution.ts`，定义 `AgentInvocation` / `AgentResult` / `AgentAdapter`。控制平面只负责 DAG、租约与状态迁移；Worker 通过适配器接收不可变调用（含任务、Attempt、幂等键与 deadline），可注入自定义适配器独立测试/部署。trace 约定：`trace_id = run_id`，事件上的 run/task/attempt/correlation 可下钻。
+- **指标与告警**：`GET /api/runtime/metrics` 返回 Run/Task/Attempt/Mailbox/事件计数、成功率、失败率、租约丢失率、ready backlog、最老 running Run 与结构化告警；`lib/observability.ts` 定义稳定告警码（`lease_loss_rate_high`、`attempt_failure_rate_high`、`mailbox_dead_letter`、`run_stalled`、`event_archive_backlog` 等），调度器 tick 对 critical 告警输出结构化日志。
+- **Run 快照**：新增 `run_snapshot`，Run 进入终态时物化任务/Attempt/消息/指标摘要，`GET /api/runs/:id` 返回 `snapshot`；快照可随时重建，删除后不影响执行主链路。
+- **事件归档**：新增 `run_event_archive` 与 `archiveOldEvents`，按 `ATOMS_EVENT_RETENTION_DAYS` 在调度器 tick 中归档旧事件；SSE 只读在线表，审计可用归档合并读取。`GET /api/runtime/archive?run_id=` 可查看归档事件与计数。
+- **迁移/回滚**：阶段 3 仅新增两张表（additive）。`tests/maintenance.test.ts` 覆盖“旧库升级后保留数据”和“删除新表后核心读取仍可用”的回滚演练。
 
 ### D11 上下文装配与审计（阶段 1）
 
@@ -271,7 +283,8 @@ demo-workspace/      演示项目文件夹（gitignore）
 
 ## 偏差与剩余项
 
-- **编排阶段 2**：DAG 并发、Run/Attempt 租约与持久化 mailbox 已落地，但默认全局并发仍为 1（保持 Demo 既有串行体验），需通过环境变量或 `ExecuteOptions.concurrency` 显式开启；跨实例的全局配额、审批、动态重规划与事件总线属于阶段 3–4。Checkpoint 落在任务边界，任务执行中途退出会按租约把 Attempt 记为 `lost` 并重试整项任务，不承诺工具级断点续跑；非幂等外部副作用需按 `side_effect_log` 人工确认。
+- **编排阶段 3**：DAG 并发、Run/Attempt 租约、持久化 mailbox、快照、事件归档与指标告警已落地；默认全局并发仍为 1，需显式配置开启。当前仍使用 SQLite，是否迁移 PostgreSQL/队列以 `docs/orchestration-baseline.md` 的阈值为准。指标接口为按请求聚合（非 Prometheus 抓取），告警只写结构化日志、未接入外部通知；事件归档默认关闭，需要显式设置保留期。审批、动态重规划、多租户配额与跨服务拆分属于阶段 4。
+- **恢复边界**：Checkpoint 仍落在任务边界，任务执行中途退出会按租约把 Attempt 记为 `lost` 并重试整项任务，不承诺工具级断点续跑；非幂等外部副作用需按 `side_effect_log` 人工确认。
 - **Agent 引擎**：通过 `lib/llm/` 接入 OpenAI-compatible Chat Completions；Macro 由 LLM 动态拆解并按需求分配任务。未配置 `ATOMS_LLM_API_KEY` / `ATOMS_LLM_BASE_URL` 或规划失败时，降级到 `lib/agents.ts` 的离线规则并在计划中明确标注；离线规则按固定角色顺序拆解，仅用于演示兜底。
 - **动态规划**：依赖按拓扑序串行执行；空计划、未知 Agent、重复任务、未知依赖和依赖成环会触发一次重试，仍失败则降级并给出原因。显式 `@Agent` 和短问答不走 LLM 规划。
 - **直接回答**：日期/时间与不含 coding 关键词的短问句由 Macro 直接回答；分类基于关键词/句式启发式，混合了 coding 与闲聊的请求会保守地走规划流程。

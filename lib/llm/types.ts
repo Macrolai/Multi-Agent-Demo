@@ -36,4 +36,6 @@ export interface AgentReply {
   thinking: string;
   source: "llm" | "fallback";
   error?: string;
+  /** 阶段 3 执行适配层给出的结构化结果；缺省按正文/错误推导。 */
+  status?: "succeeded" | "failed" | "cancelled";
 }

@@ -12,6 +12,7 @@ import {
 import { resetConcurrencyPoolsForTests } from "@/lib/concurrency";
 import { createConversation } from "@/lib/conversations";
 import { createDatabase } from "@/lib/db";
+import type { AgentAdapter, AgentInvocation } from "@/lib/execution";
 import type { LlmStreamer } from "@/lib/llm";
 import { LlmRequestError } from "@/lib/llm";
 import {
@@ -424,6 +425,76 @@ describe("lease sweep and multi-worker recovery", () => {
     expect(detail.status).toBe("done");
     expect(detail.tasks.every((task) => task.status === "done")).toBe(true);
     expect(detail.events.filter((event) => event.type === "plan.created")).toHaveLength(1);
+  });
+});
+
+describe("execution-plane adapter boundary", () => {
+  it("executes a task through an injected adapter with the attempt idempotency key", async () => {
+    const db = createDatabase(":memory:");
+    const { conversation } = setup(db);
+    const invocations: AgentInvocation[] = [];
+    const adapter: AgentAdapter = {
+      async invoke(invocation) {
+        invocations.push(invocation);
+        return {
+          status: "succeeded",
+          text: "ADAPTER_OUTPUT",
+          thinking: "adapter thinking",
+          source: "llm",
+        };
+      },
+    };
+
+    const started = startRunForConversation(db, conversation.id, "@Mark 请总结");
+    if (!started.ok) throw new Error("start failed");
+    await executeRun(db, started.value.run.id, {
+      chunkDelayMs: 0,
+      agentAdapter: adapter,
+    });
+
+    const detail = getRunDetail(db, started.value.run.id)!;
+    expect(detail.status).toBe("done");
+    expect(detail.tasks[0].outputMd).toBe("ADAPTER_OUTPUT");
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]).toMatchObject({
+      runId: detail.id,
+      taskId: detail.tasks[0].id,
+      agentKey: "mark",
+      idempotencyKey: `${detail.id}:${detail.tasks[0].id}:1`,
+    });
+    expect(invocations[0].attemptId).toBeTruthy();
+    expect(invocations[0].deadlineAt).toBeTruthy();
+    expect(invocations[0].acceptanceCriteria.length).toBeGreaterThan(0);
+  });
+
+  it("treats an adapter failure status as a retryable task failure with stable classification", async () => {
+    const db = createDatabase(":memory:");
+    const { conversation } = setup(db);
+    let calls = 0;
+    const adapter: AgentAdapter = {
+      async invoke() {
+        calls += 1;
+        if (calls === 1) {
+          return { status: "failed", text: "", thinking: "", source: "fallback", error: "模型服务响应超时" };
+        }
+        return { status: "succeeded", text: "ADAPTER_RETRY_OK", thinking: "", source: "llm" };
+      },
+    };
+
+    const started = startRunForConversation(db, conversation.id, "@Mark 请总结");
+    if (!started.ok) throw new Error("start failed");
+    await executeRun(db, started.value.run.id, {
+      chunkDelayMs: 0,
+      agentAdapter: adapter,
+      retryPolicy: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0, jitter: false },
+    });
+
+    const detail = getRunDetail(db, started.value.run.id)!;
+    expect(detail.status).toBe("done");
+    expect(detail.tasks[0].outputMd).toBe("ADAPTER_RETRY_OK");
+    expect(
+      listAttemptsForTask(db, detail.tasks[0].id).map((attempt) => attempt.status),
+    ).toEqual(["failed", "succeeded"]);
   });
 });
 

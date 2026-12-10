@@ -164,7 +164,7 @@ export function sendAgentMessage(
     );
     return { message: getAgentMessage(db, id)!, created: true };
   });
-  return send();
+  return send.immediate();
 }
 
 export interface ConsumedMessage {
@@ -213,7 +213,7 @@ export function consumeMessagesForTask(
     }
     return consumed;
   });
-  return consume();
+  return consume.immediate();
 }
 
 /** 任务成功：把所有已投递/待投递消息标记为已确认。 */

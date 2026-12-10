@@ -12,7 +12,6 @@ import {
 } from "@/lib/planning";
 import {
   generateMacroOutput,
-  generateWorkerOutput,
   type AgentReply,
   type LlmConfig,
   type LlmStreamer,
@@ -76,6 +75,11 @@ import {
   type AgentMessage,
 } from "@/lib/mailbox";
 import {
+  createLlmAgentAdapter,
+  type AgentAdapter,
+} from "@/lib/execution";
+import { getRunSnapshot, writeRunSnapshotFromDb, type RunSnapshot } from "@/lib/snapshots";
+import {
   globalSemaphore,
   resolveConcurrency,
   type ConcurrencyConfig,
@@ -99,6 +103,8 @@ export type TaskStatus = "todo" | "running" | "done" | "failed" | "skipped";
 
 export interface RunSummary {
   id: string;
+  /** trace 约定：一次 Run 的 trace id 即 run id。 */
+  traceId: string;
   conversationId: string;
   triggerType: string;
   triggerId: string | null;
@@ -178,6 +184,7 @@ interface TaskRow {
 export function toRun(row: RunRow): RunSummary {
   return {
     id: row.id,
+    traceId: row.id,
     conversationId: row.conversation_id,
     triggerType: row.trigger_type,
     triggerId: row.trigger_id,
@@ -437,6 +444,8 @@ export interface RunDetail extends RunSummary {
   checkpoints: TaskCheckpoint[];
   /** 阶段 2：持久化 mailbox，页面/审计可还原显式 handoff 与死信。 */
   messages: AgentMessage[];
+  /** 阶段 3：Run 物化快照（派生数据，可重建）。 */
+  snapshot: RunSnapshot | null;
   context: RunContextView | null;
 }
 
@@ -450,6 +459,7 @@ export function getRunDetail(db: DB, runId: string): RunDetail | null {
     attempts: listAttemptsForRun(db, runId),
     checkpoints: listCheckpointsForRun(db, runId),
     messages: listMessagesForRun(db, runId),
+    snapshot: getRunSnapshot(db, runId),
     context: getRunContextView(db, runId),
   };
 }
@@ -491,6 +501,8 @@ interface CollectedReply {
   text: string;
   thinking: string;
   cancelled: boolean;
+  /** 适配层给出的结构化状态；缺省由错误/取消推导。 */
+  agentStatus: "succeeded" | "failed" | "cancelled" | null;
   /** 适配层回退时保留的可读失败原因；纯离线降级为空。 */
   error: string | null;
 }
@@ -576,7 +588,13 @@ async function collectReply(
     }
   }
 
-  return { text: reply.text, thinking: reply.thinking, cancelled, error: reply.error ?? null };
+  return {
+    text: reply.text,
+    thinking: reply.thinking,
+    cancelled,
+    agentStatus: reply.status ?? null,
+    error: reply.error ?? null,
+  };
 }
 
 async function generateSummary(
@@ -614,6 +632,14 @@ function setRunStatus(db: DB, runId: string, status: RunStatus, errorMessage: st
     errorMessage,
     runId,
   );
+  // 终态时物化快照，页面/审计优先读取；快照失败不影响执行主链路。
+  if (["done", "failed", "cancelled"].includes(status)) {
+    try {
+      writeRunSnapshotFromDb(db, runId);
+    } catch (error) {
+      console.error("run snapshot failed", runId, error);
+    }
+  }
 }
 
 function skipRemaining(
@@ -655,6 +681,8 @@ export interface ExecuteOptions {
   retryPolicy?: Partial<RetryPolicy>;
   /** 阶段 2：并发池上限；未提供时读取 ATOMS_ORCHESTRATOR_CONCURRENCY 等环境变量。 */
   concurrency?: Partial<ConcurrencyConfig>;
+  /** 阶段 3：执行平面适配器；未提供时使用 LLM/离线回退适配器。 */
+  agentAdapter?: AgentAdapter;
   /** 测试注入：完成第 N 个任务后模拟进程退出，用于验证断点恢复。 */
   interruptAfterTask?: number;
 }
@@ -735,6 +763,9 @@ async function executeRunBody(
   const failAgent = options.failAgent ?? failToken ?? null;
   const retryPolicy = mergeRetryPolicy(options.retryPolicy);
   const workerId = getWorkerId();
+  const agentAdapter =
+    options.agentAdapter ??
+    createLlmAgentAdapter({ db, streamer: options.llmStreamer });
 
   const existingTasks = listRunTasks(db, runId);
   const resuming = existingTasks.length > 0;
@@ -1297,17 +1328,27 @@ async function executeRunBody(
             runId,
             task.assigneeKey,
             task.id,
-            (hooks, config) =>
-              generateWorkerOutput(
+            (hooks) =>
+              agentAdapter.invoke(
                 {
-                  agent: task.assigneeKey,
+                  runId,
+                  taskId: task.id,
+                  attemptId: started.id,
+                  agentKey: task.assigneeKey,
                   goal: input,
-                  project: context,
+                  instructions: task.instructionsMd ?? "",
+                  acceptanceCriteria: task.acceptanceCriteria,
                   referenceText,
+                  project: context,
+                  conversationId: run.conversationId,
+                  idempotencyKey: started.idempotencyKey,
+                  deadlineAt: started.leaseUntil,
                 },
-                hooks,
-                options.llmStreamer,
-                config,
+                {
+                  isCancelled: hooks.isCancelled,
+                  onThinking: hooks.onThinking,
+                  onDelta: hooks.onDelta,
+                },
               ),
             delay,
             true,
@@ -1319,7 +1360,11 @@ async function executeRunBody(
           clearInterval(heartbeat);
         }
 
-        if (getRun(db, runId)?.cancelRequested || reply?.cancelled) {
+        if (
+          getRun(db, runId)?.cancelRequested ||
+          reply?.cancelled ||
+          reply?.agentStatus === "cancelled"
+        ) {
           cancelTaskAttempt(db, {
             attemptId: started.id,
             fencingToken: started.fencingToken,
@@ -1335,7 +1380,7 @@ async function executeRunBody(
           return { task, status: "cancelled" };
         }
 
-        if (reply && !reply.error) {
+        if (reply && !reply.error && reply.agentStatus !== "failed") {
           // 幂等副作用边界：artifact 路径唯一 + 原子写；写入前确认租约仍有效。
           const leaseHeld = heartbeatTaskAttempt(db, {
             attemptId: started.id,

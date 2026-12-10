@@ -14,6 +14,7 @@
     "demo:reset": "tsx scripts/reset.ts",
     "visual:check": "node scripts/visual-check.mjs",
     "smoke": "node scripts/smoke-e2e.mjs",
+    "bench:pressure": "node scripts/pressure-bench.mjs",
     "visual:update": "node scripts/visual-check.mjs --update"
   },
   "dependencies": {
