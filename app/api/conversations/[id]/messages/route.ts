@@ -67,6 +67,7 @@ export async function POST(request: Request, { params }: Context) {
     contextRefMessageIds: body.context_ref_message_ids,
     replyToMessageId: body.reply_to_message_id,
     contextPriority: body.context_priority,
+    traceparent: request.headers.get("traceparent"),
   });
   if (!result.ok) return fail(result.code, result.message, result.status);
   return ok(

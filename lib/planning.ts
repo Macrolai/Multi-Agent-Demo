@@ -26,6 +26,8 @@ export interface PlannedTask {
   dependsOn: string[];
   /** 产出文件名/用途，沿用原有 artifact 约定。 */
   purpose: string;
+  /** 阶段 4：执行前需要人工审批（策略门禁）。 */
+  requiresApproval: boolean;
 }
 
 export interface PlanOutcome {
@@ -50,6 +52,8 @@ export interface CreateRunPlanOptions {
   directAgent?: WorkerAgentKey | null;
   onThinking?: (text: string) => void;
   isCancelled?: () => boolean;
+  /** 阶段 4：重规划时携带上一次失败的反馈。 */
+  feedback?: string;
 }
 
 export class PlanValidationError extends Error {
@@ -66,8 +70,8 @@ const PLAN_SYSTEM_PROMPT = [
   "你是 Atoms 多 Agent 团队的 Macro，负责拆解与协调。",
   "根据用户的真实需求，把工作分配给最合适的 Agent；不要机械地给每个 Agent 平均派活。",
   "只输出严格 JSON（不要 markdown 代码块、不要解释文字），格式：",
-  '{"tasks":[{"id":"t1","title":"短标题","goal":"任务目标","assignee":"mark","rationale":"为什么由该 Agent 负责","instructions":"执行说明","acceptance_criteria":["可验收标准"],"depends_on":[]}]}',
-  "规则：1–8 项任务；id 唯一；assignee 只能是 mark/michael/martin/max；依赖只能引用已出现的 id 且不能成环；没有依赖时 depends_on 为空数组。",
+  '{"tasks":[{"id":"t1","title":"短标题","goal":"任务目标","assignee":"mark","rationale":"为什么由该 Agent 负责","instructions":"执行说明","acceptance_criteria":["可验收标准"],"depends_on":[],"requires_approval":false}]}',
+  "规则：1–8 项任务；id 唯一；assignee 只能是 mark/michael/martin/max；依赖只能引用已出现的 id 且不能成环；没有依赖时 depends_on 为空数组；只有高风险或需要人工确认的任务才把 requires_approval 设为 true。",
 ].join("\n");
 
 const AGENT_CAPABILITIES = WORKER_ORDER.map(
@@ -78,6 +82,7 @@ function planningPrompt(
   input: string,
   project: ProjectContext | null,
   contextText?: string,
+  feedback?: string,
 ): string {
   const lines = [
     "可用 Agent：",
@@ -98,6 +103,13 @@ function planningPrompt(
     "请判断真正需要哪些角色、各自负责什么；同一角色可以承担多项边界清晰的任务，也可以跳过不需要的角色。",
     "每项任务必须有明确目标、执行说明和可验收标准；必要时用 depends_on 表达前置依赖。",
   );
+  if (feedback?.trim()) {
+    lines.push(
+      "",
+      "上一次计划执行失败，反馈如下（请据此重新规划，保留仍然有效的任务思路）：",
+      feedback.trim(),
+    );
+  }
   return lines.join("\n");
 }
 
@@ -213,6 +225,8 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
     }
     goals.add(normalize(goal));
 
+    const requiresApproval =
+      item.requires_approval === true || item.requiresApproval === true;
     return {
       id,
       title,
@@ -223,6 +237,7 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
       acceptanceCriteria,
       dependsOn,
       purpose: title,
+      requiresApproval,
     };
   });
 
@@ -295,6 +310,7 @@ function directPlan(agent: WorkerAgentKey, input: string): PlanOutcome {
         acceptanceCriteria: ["回应覆盖用户请求", "输出结构清晰、可读"],
         dependsOn: [],
         purpose: AGENTS[agent].purpose,
+        requiresApproval: false,
       },
     ],
   };
@@ -315,6 +331,7 @@ function fallbackPlan(input: string, reason: string): PlanOutcome {
     acceptanceCriteria: ["产出完整、可读，并覆盖目标中的明确要求"],
     dependsOn: [],
     purpose: task.purpose,
+    requiresApproval: false,
   }));
   return {
     kind: legacy.kind,
@@ -369,6 +386,7 @@ export async function createRunPlan(
             input,
             options.project ?? null,
             options.contextText,
+            options.feedback,
           )}${retryNote}`,
         },
         hooks,

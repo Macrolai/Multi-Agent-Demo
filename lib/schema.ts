@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS project (
   folder_name TEXT NOT NULL,
   folder_marker_id TEXT NOT NULL,
   folder_status TEXT NOT NULL DEFAULT 'ok',
+  tenant_id TEXT NOT NULL DEFAULT 'default',
   bound_at TEXT NOT NULL,
   last_verified_at TEXT,
   created_at TEXT NOT NULL,
@@ -104,6 +105,10 @@ CREATE TABLE IF NOT EXISTS run (
   error_message TEXT,
   orchestrator_id TEXT,
   orchestrator_lease_until TEXT,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  plan_version INTEGER NOT NULL DEFAULT 1,
+  trace_id TEXT,
+  usage_recorded INTEGER NOT NULL DEFAULT 0,
   started_at TEXT,
   finished_at TEXT
 );
@@ -137,6 +142,8 @@ CREATE TABLE IF NOT EXISTS task (
   purpose TEXT,
   version INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 3,
+  plan_version INTEGER NOT NULL DEFAULT 1,
+  requires_approval INTEGER NOT NULL DEFAULT 0,
   error_class TEXT,
   error_message TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
@@ -255,6 +262,80 @@ CREATE TABLE IF NOT EXISTS run_event_archive (
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_event_archive_run ON run_event_archive(run_id, seq);
+
+-- 阶段 4：计划版本、审批/策略门禁、租户配额、补偿工作流（additive）。
+CREATE TABLE IF NOT EXISTS run_plan (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  source TEXT NOT NULL DEFAULT 'llm',
+  title TEXT NOT NULL DEFAULT '',
+  rationale TEXT,
+  replaces_version INTEGER,
+  tasks_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_plan_version ON run_plan(run_id, version);
+
+CREATE TABLE IF NOT EXISTS run_decision (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES task(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'approval',
+  status TEXT NOT NULL DEFAULT 'pending',
+  question TEXT NOT NULL,
+  risk TEXT,
+  options_json TEXT NOT NULL DEFAULT '[]',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  requested_at TEXT NOT NULL,
+  decided_at TEXT,
+  decided_by TEXT,
+  note TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_decision_pending
+  ON run_decision(run_id, task_id, kind) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_run_decision_run ON run_decision(run_id, requested_at);
+
+CREATE TABLE IF NOT EXISTS tenant (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  monthly_budget_usd REAL NOT NULL DEFAULT 10,
+  max_concurrent_runs INTEGER NOT NULL DEFAULT 4,
+  max_plan_tasks INTEGER NOT NULL DEFAULT 8,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tenant_usage (
+  tenant_id TEXT NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+  period TEXT NOT NULL,
+  runs INTEGER NOT NULL DEFAULT 0,
+  tasks INTEGER NOT NULL DEFAULT 0,
+  tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, period)
+);
+
+CREATE TABLE IF NOT EXISTS compensation_action (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES task(id) ON DELETE SET NULL,
+  attempt_id TEXT,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  idempotency_key TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  result_json TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_compensation_key ON compensation_action(idempotency_key);
 
 CREATE TABLE IF NOT EXISTS schedule (
   id TEXT PRIMARY KEY,

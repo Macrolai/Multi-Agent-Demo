@@ -42,11 +42,28 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   // 阶段 2（DAG 并发与多 Worker）：Run 级编排租约，保证同一 Run 只有一个编排者。
   ensureColumn(db, "run", "orchestrator_id", "TEXT");
   ensureColumn(db, "run", "orchestrator_lease_until", "TEXT");
+  // 阶段 4：租户、计划版本、trace 与用量记账。
+  ensureColumn(db, "run", "tenant_id", "TEXT NOT NULL DEFAULT 'default'");
+  ensureColumn(db, "run", "plan_version", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(db, "run", "trace_id", "TEXT");
+  ensureColumn(db, "run", "usage_recorded", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "project", "tenant_id", "TEXT NOT NULL DEFAULT 'default'");
+  ensureColumn(db, "task", "plan_version", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(db, "task", "requires_approval", "INTEGER NOT NULL DEFAULT 0");
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_run_event_attempt ON run_event(attempt_id)",
   );
+  seedDefaultTenant(db);
   seedAgentProfiles(db);
   return db;
+}
+
+function seedDefaultTenant(db: DB): void {
+  db.prepare(
+    `INSERT INTO tenant (id, name, monthly_budget_usd, max_concurrent_runs, max_plan_tasks, created_at, updated_at)
+     VALUES ('default', '默认租户', 10, 4, 8, ?, ?)
+     ON CONFLICT(id) DO NOTHING`,
+  ).run(nowIso(), nowIso());
 }
 
 export function getDb(): DB {

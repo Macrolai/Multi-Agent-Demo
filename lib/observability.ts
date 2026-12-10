@@ -25,6 +25,7 @@ export interface OrchestrationMetrics {
     total: number;
     queued: number;
     running: number;
+    waitingInput: number;
     done: number;
     failed: number;
     cancelled: number;
@@ -227,6 +228,7 @@ export function collectMetrics(db: DB, now: Date = new Date()): OrchestrationMet
       total: Object.values(runCounts).reduce((sum, value) => sum + value, 0),
       queued: runCounts.queued ?? 0,
       running: runCounts.running ?? 0,
+      waitingInput: runCounts.waiting_input ?? 0,
       done: runCounts.done ?? 0,
       failed: runCounts.failed ?? 0,
       cancelled: runCounts.cancelled ?? 0,

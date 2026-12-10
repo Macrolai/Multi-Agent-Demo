@@ -91,6 +91,20 @@ function eventDescription(event: LiveEvent): string {
       return "检测到未完成执行，从任务边界恢复";
     case "run.cancel_requested":
       return "收到停止请求";
+    case "run.waiting_input":
+      return "等待人工审批";
+    case "approval.requested":
+      return `等待审批：${String(payload.question ?? "")}`;
+    case "approval.decided":
+      return payload.status === "approved" ? "审批已通过" : "审批已拒绝";
+    case "plan.replaced":
+      return `计划已替换为 v${String(payload.toVersion ?? "")}`;
+    case "compensation.queued":
+      return "已登记补偿动作";
+    case "compensation.completed":
+      return "补偿已执行";
+    case "compensation.failed":
+      return "补偿执行失败";
     case "agent.thinking":
       return "正在思考";
     case "agent.message":
@@ -189,7 +203,8 @@ export function RunLive({
         ? "failed"
         : "cancelled"
     : initialStatus;
-  const running = status === "running" || status === "queued";
+  const waitingApproval = status === "waiting_input";
+  const running = status === "running" || status === "queued" || waitingApproval;
 
   const planEvent = events.find((event) => event.type === "plan.created");
   const planTasks = (planEvent?.payload.tasks as PlanTask[] | undefined) ?? [];
@@ -271,6 +286,36 @@ export function RunLive({
     }
   }
 
+  const pendingApproval = (() => {
+    const requested = [...events]
+      .reverse()
+      .find((event) => event.type === "approval.requested");
+    if (!requested) return null;
+    const decisionId = String(requested.payload.decisionId ?? "");
+    if (!decisionId) return null;
+    const decided = events.some(
+      (event) =>
+        event.type === "approval.decided" &&
+        String(event.payload.decisionId ?? "") === decisionId,
+    );
+    return decided ? null : { decisionId, payload: requested.payload, seq: requested.seq };
+  })();
+  const [deciding, setDeciding] = useState<"approved" | "rejected" | null>(null);
+
+  async function decide(status: "approved" | "rejected") {
+    if (!pendingApproval) return;
+    setDeciding(status);
+    try {
+      await fetch(`/api/runs/${runId}/decisions/${pendingApproval.decisionId}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+    } finally {
+      setDeciding(null);
+    }
+  }
+
   const summary = (terminal?.payload.summary as string | undefined) ?? null;
   const summaryThinking = (terminal?.payload.thinking as string | undefined) ?? "";
   const startedAt = events[0]?.createdAt ?? null;
@@ -322,16 +367,20 @@ export function RunLive({
         ? "执行失败"
         : status === "cancelled"
           ? "已停止"
-          : `执行中${connection === "reconnecting" ? " · 重连中" : ""}`;
+          : waitingApproval
+            ? "等待审批"
+            : `执行中${connection === "reconnecting" ? " · 重连中" : ""}`;
 
   const statusColor =
     status === "failed"
       ? "bg-danger"
       : status === "cancelled"
         ? "bg-ink-tertiary"
-        : status === "done"
-          ? "bg-success"
-          : "bg-brand live-ring";
+        : waitingApproval
+          ? "bg-brand"
+          : status === "done"
+            ? "bg-success"
+            : "bg-brand live-ring";
 
   const doneCount = planTasks.filter((task) => taskStatus.get(task.id) === "done").length;
   const progress = planTasks.length > 0 ? doneCount / planTasks.length : 0;
@@ -523,6 +572,38 @@ export function RunLive({
               );
             })}
           </ul>
+        </div>
+      ) : null}
+
+      {pendingApproval ? (
+        <div className="surface-card rounded-l border-[.5px] border-brand-tint12 bg-surface-elevated p-3 shadow-card">
+          <p className="text-body-strong text-ink-primary">需要人工审批</p>
+          <p className="mt-1 text-small text-ink-secondary">
+            {String(pendingApproval.payload.question ?? "该任务需要审批后才能继续")}
+          </p>
+          {pendingApproval.payload.risk ? (
+            <p className="mt-1 text-caption text-ink-tertiary">
+              风险说明：{String(pendingApproval.payload.risk)}
+            </p>
+          ) : null}
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void decide("approved")}
+              disabled={deciding !== null}
+              className="press h-8 rounded-m bg-brand px-3 text-body-strong text-white shadow-brand hover:bg-brand-hover disabled:opacity-60"
+            >
+              {deciding === "approved" ? "处理中…" : "批准并继续"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void decide("rejected")}
+              disabled={deciding !== null}
+              className="press h-8 rounded-m px-3 text-small text-ink-secondary shadow-rim hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+            >
+              {deciding === "rejected" ? "处理中…" : "拒绝"}
+            </button>
+          </div>
         </div>
       ) : null}
 

@@ -106,6 +106,7 @@ describe("orchestration metrics", () => {
         total: 2,
         queued: 0,
         running: 1,
+        waitingInput: 0,
         done: 1,
         failed: 0,
         cancelled: 0,

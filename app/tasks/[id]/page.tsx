@@ -40,7 +40,10 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
   }
   const usable = !project || project.folderStatus === "ok";
   const latestRun = getLatestRunForConversation(db, id);
-  const active = latestRun?.status === "queued" || latestRun?.status === "running";
+  const active =
+    latestRun?.status === "queued" ||
+    latestRun?.status === "running" ||
+    latestRun?.status === "waiting_input";
   const page = listRecentMessages(db, id, { limit: 10 });
   const artifacts = project ? listConversationArtifacts(db, id) : [];
   const failedArtifacts = latestRun
@@ -73,7 +76,9 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
 
   const disabled = !usable || active;
   const disabledHint = active
-    ? "团队正在执行，可在上方停止"
+    ? latestRun?.status === "waiting_input"
+      ? "等待人工审批，请在上方处理后继续"
+      : "团队正在执行，可在上方停止"
     : usable
       ? undefined
       : `${project ? folderStatusLabel(project.folderStatus) : "项目文件夹不可用"}，恢复后才能发送`;

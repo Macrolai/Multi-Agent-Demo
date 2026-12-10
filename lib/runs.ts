@@ -8,7 +8,6 @@ import {
 import {
   createRunPlan,
   type PlanOutcome,
-  type PlannedTask,
 } from "@/lib/planning";
 import {
   generateMacroOutput,
@@ -80,6 +79,35 @@ import {
 } from "@/lib/execution";
 import { getRunSnapshot, writeRunSnapshotFromDb, type RunSnapshot } from "@/lib/snapshots";
 import {
+  initializePlan,
+  listPlanVersions,
+  replacePlan,
+  type RunPlanVersion,
+} from "@/lib/plans";
+import { insertPlanTasks } from "@/lib/plan-tasks";
+import {
+  decideRun,
+  getPendingApproval,
+  hasApprovedDecision,
+  listDecisionsForRun,
+  requestApproval,
+  type RunDecision,
+} from "@/lib/decisions";
+import { evaluateTaskPolicy } from "@/lib/policy";
+import {
+  enqueueArtifactCompensations,
+  listCompensationsForRun,
+  runCompensations,
+  type CompensationAction,
+} from "@/lib/compensation";
+import {
+  checkTenantQuota,
+  recordRunStarted,
+  recordRunUsageOnce,
+  resolveTenantId,
+} from "@/lib/tenants";
+import { resolveTrace } from "@/lib/tracing";
+import {
   globalSemaphore,
   resolveConcurrency,
   type ConcurrencyConfig,
@@ -98,13 +126,21 @@ import {
 export { appendEvent, listRunEvents };
 export type { RunEventView } from "@/lib/run-events";
 
-export type RunStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "waiting_input"
+  | "done"
+  | "failed"
+  | "cancelled";
 export type TaskStatus = "todo" | "running" | "done" | "failed" | "skipped";
 
 export interface RunSummary {
   id: string;
-  /** trace 约定：一次 Run 的 trace id 即 run id。 */
+  /** 阶段 4：W3C trace id；旧数据回退为 run id。 */
   traceId: string;
+  tenantId: string;
+  planVersion: number;
   conversationId: string;
   triggerType: string;
   triggerId: string | null;
@@ -137,6 +173,9 @@ export interface RunTask {
   purpose: string | null;
   errorClass: string | null;
   errorMessage: string | null;
+  /** 阶段 4：计划版本与审批标记。 */
+  planVersion: number;
+  requiresApproval: boolean;
   /** 阶段 2：DAG 就绪状态。todo 且依赖全部成功时为 true。 */
   ready: boolean;
   /** 尚未满足的前置任务 id，用于页面展示“等待依赖”。 */
@@ -147,6 +186,9 @@ export interface RunTask {
 
 interface RunRow {
   id: string;
+  tenant_id: string;
+  plan_version: number;
+  trace_id: string | null;
   conversation_id: string;
   trigger_type: string;
   trigger_id: string | null;
@@ -176,6 +218,8 @@ interface TaskRow {
   acceptance_md: string | null;
   depends_on: string | null;
   purpose: string | null;
+  plan_version: number;
+  requires_approval: number;
   error_class: string | null;
   error_message: string | null;
   sort_order: number;
@@ -184,7 +228,9 @@ interface TaskRow {
 export function toRun(row: RunRow): RunSummary {
   return {
     id: row.id,
-    traceId: row.id,
+    traceId: row.trace_id ?? row.id,
+    tenantId: row.tenant_id,
+    planVersion: row.plan_version,
     conversationId: row.conversation_id,
     triggerType: row.trigger_type,
     triggerId: row.trigger_id,
@@ -216,6 +262,8 @@ function toTask(row: TaskRow): RunTask {
     acceptanceCriteria: parseStringArray(row.acceptance_md),
     dependsOn: parseStringArray(row.depends_on),
     purpose: row.purpose,
+    planVersion: row.plan_version,
+    requiresApproval: row.requires_approval === 1,
     errorClass: row.error_class,
     errorMessage: row.error_message,
     ready: row.status === "todo",
@@ -323,8 +371,15 @@ export function startRunForConversation(
     contextRefMessageIds?: unknown;
     replyToMessageId?: unknown;
     contextPriority?: unknown;
+    /** 阶段 4：上游 W3C traceparent，用于 trace 传播。 */
+    traceparent?: unknown;
   } = {},
 ): { ok: true; value: StartRunResult & { warnings: string[] } } | { ok: false; code: string; message: string; status: number } {
+  // 阶段 4：多租户配额/预算在写入用户消息前检查，避免产生幽灵消息。
+  const tenantId = resolveTenantId(db, conversationId);
+  const quota = checkTenantQuota(db, tenantId);
+  if (!quota.ok) return { ok: false, code: quota.code, message: quota.message, status: 429 };
+
   const cleanedContent = content.replace(/\[fail:(mark|michael|martin|max)\]\s*/gi, "").trim();
   const visibleContent = cleanedContent || content;
   const added = addUserMessage(db, conversationId, visibleContent, {
@@ -347,19 +402,25 @@ export function startRunForConversation(
 
   const now = nowIso();
   const runId = `run_${randomUUID()}`;
+  const trace = resolveTrace(
+    typeof inputs.traceparent === "string" ? inputs.traceparent : null,
+  );
   db.prepare(
     `INSERT INTO run
       (id, conversation_id, trigger_type, trigger_id, trigger_message_id, user_input, mode, status,
-       cancel_requested, artifact_write_status, started_at, finished_at)
-     VALUES (?, ?, 'user', NULL, ?, ?, ?, 'queued', 0, NULL, NULL, NULL)`,
+       cancel_requested, artifact_write_status, tenant_id, plan_version, trace_id, started_at, finished_at)
+     VALUES (?, ?, 'user', NULL, ?, ?, ?, 'queued', 0, NULL, ?, 1, ?, NULL, NULL)`,
   ).run(
     runId,
     conversationId,
     added.message.id,
     content,
     directMention(content) ? "direct" : "decompose",
+    tenantId,
+    trace.traceId,
   );
   db.prepare("UPDATE message SET run_id = ? WHERE id = ?").run(runId, added.message.id);
+  recordRunStarted(db, runId);
 
   const run = getRun(db, runId)!;
   if (process.env.ATOMS_EXECUTOR_DISABLED !== "1") {
@@ -397,14 +458,17 @@ export function createRun(
     triggerId?: string | null;
     triggerMessageId?: string | null;
     mode?: string;
+    traceparent?: string | null;
   } = {},
 ): RunSummary {
   const id = `run_${randomUUID()}`;
+  const tenantId = resolveTenantId(db, conversationId);
+  const trace = resolveTrace(options.traceparent ?? null);
   db.prepare(
     `INSERT INTO run
       (id, conversation_id, trigger_type, trigger_id, trigger_message_id, user_input, mode, status,
-       cancel_requested, artifact_write_status, started_at, finished_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL)`,
+       cancel_requested, artifact_write_status, tenant_id, plan_version, trace_id, started_at, finished_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, ?, 1, ?, NULL, NULL)`,
   ).run(
     id,
     conversationId,
@@ -413,14 +477,22 @@ export function createRun(
     options.triggerMessageId ?? null,
     input,
     options.mode ?? "decompose",
+    tenantId,
+    trace.traceId,
   );
+  recordRunStarted(db, id);
   return getRun(db, id)!;
 }
 
 export function requestStop(db: DB, runId: string): RunSummary | null {
   const run = getRun(db, runId);
   if (!run) return null;
-  if ((run.status === "queued" || run.status === "running") && !run.cancelRequested) {
+  if (
+    (run.status === "queued" ||
+      run.status === "running" ||
+      run.status === "waiting_input") &&
+    !run.cancelRequested
+  ) {
     // 取消是持久化事实：先落库，Worker 在任务边界与生成前后协作式检查。
     db.prepare("UPDATE run SET cancel_requested = 1 WHERE id = ?").run(runId);
     appendEvent(db, runId, "run.cancel_requested", {
@@ -446,6 +518,10 @@ export interface RunDetail extends RunSummary {
   messages: AgentMessage[];
   /** 阶段 3：Run 物化快照（派生数据，可重建）。 */
   snapshot: RunSnapshot | null;
+  /** 阶段 4：计划版本、审批决策与补偿动作。 */
+  plans: RunPlanVersion[];
+  decisions: RunDecision[];
+  compensations: CompensationAction[];
   context: RunContextView | null;
 }
 
@@ -460,6 +536,9 @@ export function getRunDetail(db: DB, runId: string): RunDetail | null {
     checkpoints: listCheckpointsForRun(db, runId),
     messages: listMessagesForRun(db, runId),
     snapshot: getRunSnapshot(db, runId),
+    plans: listPlanVersions(db, runId),
+    decisions: listDecisionsForRun(db, runId),
+    compensations: listCompensationsForRun(db, runId),
     context: getRunContextView(db, runId),
   };
 }
@@ -632,8 +711,13 @@ function setRunStatus(db: DB, runId: string, status: RunStatus, errorMessage: st
     errorMessage,
     runId,
   );
-  // 终态时物化快照，页面/审计优先读取；快照失败不影响执行主链路。
+  // 终态时记账并物化快照，页面/审计优先读取；失败不影响执行主链路。
   if (["done", "failed", "cancelled"].includes(status)) {
+    try {
+      recordRunUsageOnce(db, runId);
+    } catch (error) {
+      console.error("run usage recording failed", runId, error);
+    }
     try {
       writeRunSnapshotFromDb(db, runId);
     } catch (error) {
@@ -960,54 +1044,15 @@ async function executeRunBody(
       return getRun(db, runId)!;
     }
 
-    const planTasks: PlannedTask[] = plan.tasks;
-    const taskIds = planTasks.map(() => `task_${randomUUID()}`);
-    const idByPlanId = new Map(planTasks.map((task, index) => [task.id, taskIds[index]]));
-    tasks = planTasks.map((task, index) => {
-      const id = taskIds[index];
-      const dependsOn = task.dependsOn
-        .map((planId) => idByPlanId.get(planId))
-        .filter((value): value is string => Boolean(value));
-      db.prepare(
-        `INSERT INTO task
-          (id, run_id, title, assignee_key, status, output_md, goal_md, rationale,
-           instructions_md, acceptance_md, depends_on, purpose, max_attempts, sort_order)
-         VALUES (?, ?, ?, ?, 'todo', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        id,
-        runId,
-        task.title,
-        task.assigneeKey,
-        task.goal,
-        task.rationale,
-        task.instructions,
-        JSON.stringify(task.acceptanceCriteria),
-        JSON.stringify(dependsOn),
-        task.purpose,
-        retryPolicy.maxAttempts,
-        index + 1,
-      );
-      return {
-        id,
-        runId,
-        title: task.title,
-        assigneeKey: task.assigneeKey,
-        status: "todo",
-        outputMd: null,
-        goalMd: task.goal,
-        rationale: task.rationale,
-        instructionsMd: task.instructions,
-        acceptanceCriteria: task.acceptanceCriteria,
-        dependsOn,
-        purpose: task.purpose,
-        errorClass: null,
-        errorMessage: null,
-        ready: dependsOn.length === 0,
-        blockedBy: dependsOn,
-        attemptCount: 0,
-        sortOrder: index + 1,
-      };
+    insertPlanTasks(db, {
+      runId,
+      tasks: plan.tasks,
+      planVersion: 1,
+      maxAttempts: retryPolicy.maxAttempts,
     });
+    db.prepare("UPDATE run SET plan_version = 1 WHERE id = ?").run(runId);
+    initializePlan(db, runId, plan, 1);
+    tasks = listRunTasks(db, runId);
 
     appendEvent(db, runId, "plan.created", {
       agentKey: "macro",
@@ -1148,6 +1193,13 @@ async function executeRunBody(
       });
     }
     await persistRunArtifacts(db, runId, context?.id ?? null);
+    // 阶段 4：失败任务的副作用走补偿账本，避免静默保留半成品。
+    try {
+      enqueueArtifactCompensations(db, { runId, taskId: task.id });
+      await runCompensations(db, runId);
+    } catch (error) {
+      console.error("run compensation failed", runId, error);
+    }
     setRunStatus(db, runId, "failed", errorCode);
     appendEvent(db, runId, "run.failed", {
       payload: {
@@ -1211,7 +1263,7 @@ async function executeRunBody(
 
   type TaskOutcome = {
     task: RunTask;
-    status: "done" | "failed" | "cancelled" | "yield";
+    status: "done" | "failed" | "cancelled" | "yield" | "waiting";
     errorCode?: string;
     errorClass?: string;
   };
@@ -1220,6 +1272,46 @@ async function executeRunBody(
     globalPool.run(async () => {
       const correlationId = taskCorrelationId(runId, task.id);
       if (getRun(db, runId)?.cancelRequested) return { task, status: "cancelled" };
+
+      // 阶段 4：策略门禁。拒绝直接终止任务；需要审批时暂停 Run，等待人工决策。
+      const policy = evaluateTaskPolicy(task);
+      if (policy.action === "deny") {
+        db.prepare(
+          `UPDATE task SET status = 'failed', error_class = 'policy',
+                  error_message = ?, version = version + 1
+           WHERE id = ? AND status = 'todo'`,
+        ).run(policy.reason ?? "策略拒绝", task.id);
+        appendEvent(db, runId, "task.failed", {
+          agentKey: task.assigneeKey,
+          taskId: task.id,
+          correlationId,
+          payload: {
+            code: "policy_denied",
+            message: policy.reason ?? "策略拒绝",
+            error_class: "policy",
+          },
+        });
+        return {
+          task,
+          status: "failed",
+          errorCode: "policy_denied",
+          errorClass: "policy",
+        };
+      }
+      if (
+        policy.action === "approval" &&
+        !hasApprovedDecision(db, runId, task.id)
+      ) {
+        requestApproval(db, {
+          runId,
+          taskId: task.id,
+          title: task.title,
+          agentKey: task.assigneeKey,
+          reason: policy.reason ?? "该任务需要人工审批",
+          payload: { planVersion: task.planVersion, rule: policy.rule },
+        });
+        return { task, status: "waiting" };
+      }
 
       if (failAgent === task.assigneeKey) {
         const injected = demoInjectedFailure();
@@ -1584,6 +1676,7 @@ async function executeRunBody(
   const failureRef: {
     value: { task: RunTask; errorCode: string; errorClass: string } | null;
   } = { value: null };
+  const waitingRef: { value: boolean } = { value: false };
   let cancelled = false;
 
   const dependenciesDone = (task: RunTask): boolean =>
@@ -1604,6 +1697,7 @@ async function executeRunBody(
       .then((outcome) => {
         if (outcome.status === "done") state.set(task.id, "done");
         else if (outcome.status === "cancelled") state.set(task.id, "skipped");
+        else if (outcome.status === "waiting") waitingRef.value = true;
         else if (outcome.status === "failed") {
           state.set(task.id, "failed");
           if (!failureRef.value) {
@@ -1627,7 +1721,7 @@ async function executeRunBody(
 
   while (true) {
     if (getRun(db, runId)?.cancelRequested) cancelled = true;
-    if (!cancelled && !failureRef.value) {
+    if (!cancelled && !failureRef.value && !waitingRef.value) {
       while (inFlight.size < concurrency.perRun) {
         const task = nextReadyTask();
         if (!task) break;
@@ -1654,6 +1748,19 @@ async function executeRunBody(
       failureRef.value.errorCode,
       failureRef.value.errorClass,
     );
+    return getRun(db, runId)!;
+  }
+
+  if (waitingRef.value) {
+    // 阶段 4：策略门禁暂停 Run，等待人工审批；租约由外层释放，批准后重新进入调度。
+    setRunStatus(db, runId, "waiting_input");
+    appendEvent(db, runId, "run.waiting_input", {
+      payload: {
+        pending: listDecisionsForRun(db, runId).filter(
+          (decision) => decision.status === "pending",
+        ).length,
+      },
+    });
     return getRun(db, runId)!;
   }
 

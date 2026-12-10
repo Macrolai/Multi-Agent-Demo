@@ -7,7 +7,7 @@ Atoms 风格的多 Agent 协作工作台 Demo。按 `atoms-mvp-demo-plan-v3.0.md
 - Next.js 16（App Router）+ React 19 + TypeScript
 - Tailwind CSS 3；设计令牌以 CSS 变量挂在 `:root`（`app/globals.css`），映射到 Tailwind theme
 - SQLite（better-sqlite3，WAL）；方案 §10 全量表
-- Vitest + Testing Library（325 个测试）
+- Vitest + Testing Library（338 个测试）
 - SSE 实时事件；单进程 Orchestrator、Run/Attempt 租约、DAG 并发池与定时器（Demo 级）
 
 ## 启动
@@ -44,6 +44,10 @@ npm run dev            # http://localhost:3000
 | `ATOMS_RUN_CONCURRENCY` | `2` | 单个 Run 的并发任务上限（不超过全局上限） |
 | `ATOMS_AGENT_CONCURRENCY` | `1` | 单个 Agent 的并发任务上限（1–8） |
 | `ATOMS_EVENT_RETENTION_DAYS` | 关闭 | 设为正整数后，调度器 tick 将更早的 `run_event` 归档到 `run_event_archive` |
+| `ATOMS_MAX_PLAN_VERSIONS` | `3` | 单个 Run 的计划版本上限（1–10），超过后拒绝重规划 |
+| `ATOMS_POLICY_DENY_AGENTS` | 空 | 逗号分隔的 Agent key（或 `*`），直接拒绝执行 |
+| `ATOMS_POLICY_REQUIRE_APPROVAL` | 空 | 逗号分隔的 Agent key（或 `*`），执行前需要等待审批 |
+| `ATOMS_COST_PER_1K_TOKENS` | `0` | 成本估算单价（USD / 1K tokens）；未配置时仅记录 tokens |
 | `ATOMS_CONTEXT_TRANSITIVE_REFS` | 关闭 | 设为 `1` 启用最多 1 层的消息传递引用展开 |
 
 唯一 LLM 接入方式是 **OpenAI-compatible Chat Completions**：向 `{BASE_URL}/chat/completions` 发起流式 SSE 请求，正文读取 `choices[].delta.content`，思考读取 `reasoning_content` / `reasoning` / `thinking`（没有这些字段时留空）。请求会带上稳定的 `x-opencode-session`（取当前会话 ID），兼容 OpenCode Go 等要求会话路由头的网关；普通兼容服务会忽略该头。
@@ -165,6 +169,15 @@ ATOMS_LLM_MODEL=deepseek-chat
 - **事件归档**：新增 `run_event_archive` 与 `archiveOldEvents`，按 `ATOMS_EVENT_RETENTION_DAYS` 在调度器 tick 中归档旧事件；SSE 只读在线表，审计可用归档合并读取。`GET /api/runtime/archive?run_id=` 可查看归档事件与计数。
 - **迁移/回滚**：阶段 3 仅新增两张表（additive）。`tests/maintenance.test.ts` 覆盖“旧库升级后保留数据”和“删除新表后核心读取仍可用”的回滚演练。
 
+### D15 治理、配额与生产化（编排阶段 4）
+
+- **计划版本与有界重规划**：新增 `run_plan` 与 `task.plan_version`。`POST /api/runs/:id/replan`（或 `replacePlan`）生成新版本、清理/跳过未开始任务、保留已完成 Attempt 与产物；`ATOMS_MAX_PLAN_VERSIONS` 限制版本数，超限返回 `plan_version_limit`。
+- **waiting_input 审批与策略门禁**：计划可标记 `requires_approval`；任务在创建 Attempt 前生成待审批决策，Run 进入 `waiting_input` 并暂停调度。`POST /api/runs/:id/decisions/:decisionId` 批准后继续、拒绝后任务以 `policy` 失败。`ATOMS_POLICY_DENY_AGENTS` / `ATOMS_POLICY_REQUIRE_APPROVAL` 提供确定性策略门禁；执行面板显示审批卡片与等待状态。
+- **多租户配额与成本**：新增 `tenant` / `tenant_usage`，`project.tenant_id` 决定 Run 的租户。创建 Run 前检查并发与月度预算，超限返回 429 且不写用户消息；Run 终态一次性记录 tasks/tokens/估算成本（`ATOMS_COST_PER_1K_TOKENS`）。`GET /api/runtime/usage` 返回配额与用量。
+- **补偿工作流**：新增 `compensation_action`。失败任务的产物登记幂等补偿并标记 `skipped`（保留文件与审计，不做危险删除）；`runCompensations` 支持注入自定义 executor，失败动作保留现场。
+- **Prometheus / OTel**：`GET /api/runtime/metrics?format=prometheus` 输出 Prometheus 文本；Run 创建接受 W3C `traceparent` 并持久化 `trace_id`，`GET /api/runtime/trace/:runId` 提供单 Run trace 视图（Task/Attempt/决策/补偿/事件）。
+- **迁移/回滚**：阶段 4 仍为 additive（5 张新表 + 列）；`tests/phase4.test.ts` 覆盖旧库升级与删表回滚演练，运营/容量/人工决策见 `docs/phase4-operations.md`。
+
 ### D11 上下文装配与审计（阶段 1）
 
 - 新增统一上下文装配器 `lib/context.ts`：附件与显式引用统一成带版本、来源 id、原始/实际字符数、截断标记的 sections。
@@ -283,7 +296,7 @@ demo-workspace/      演示项目文件夹（gitignore）
 
 ## 偏差与剩余项
 
-- **编排阶段 3**：DAG 并发、Run/Attempt 租约、持久化 mailbox、快照、事件归档与指标告警已落地；默认全局并发仍为 1，需显式配置开启。当前仍使用 SQLite，是否迁移 PostgreSQL/队列以 `docs/orchestration-baseline.md` 的阈值为准。指标接口为按请求聚合（非 Prometheus 抓取），告警只写结构化日志、未接入外部通知；事件归档默认关闭，需要显式设置保留期。审批、动态重规划、多租户配额与跨服务拆分属于阶段 4。
+- **编排阶段 4**：计划版本/重规划、审批门禁、租户配额与成本、补偿、Prometheus 与 W3C trace 已落地；重规划为显式触发（未内建自动重规划），审批为单级人工决策，成本按字符估算，租户隔离目前覆盖 Run 与用量维度（登录仍为单账号）。Prometheus 为抓取端点、未内置 OTLP exporter。生产化人工事项见 `docs/phase4-operations.md`。
 - **恢复边界**：Checkpoint 仍落在任务边界，任务执行中途退出会按租约把 Attempt 记为 `lost` 并重试整项任务，不承诺工具级断点续跑；非幂等外部副作用需按 `side_effect_log` 人工确认。
 - **Agent 引擎**：通过 `lib/llm/` 接入 OpenAI-compatible Chat Completions；Macro 由 LLM 动态拆解并按需求分配任务。未配置 `ATOMS_LLM_API_KEY` / `ATOMS_LLM_BASE_URL` 或规划失败时，降级到 `lib/agents.ts` 的离线规则并在计划中明确标注；离线规则按固定角色顺序拆解，仅用于演示兜底。
 - **动态规划**：依赖按拓扑序串行执行；空计划、未知 Agent、重复任务、未知依赖和依赖成环会触发一次重试，仍失败则降级并给出原因。显式 `@Agent` 和短问答不走 LLM 规划。
