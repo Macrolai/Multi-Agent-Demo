@@ -32,12 +32,12 @@ export function Toaster() {
   if (items.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 flex-col items-center gap-2">
+    <div className="pointer-events-none fixed inset-x-0 bottom-6 z-[70] flex flex-col items-center gap-2 px-4">
       {items.map((item) => (
         <div
           key={item.id}
           role="status"
-          className="rounded-m bg-ink-dark px-3.5 py-2 text-small text-ink-inverse shadow-pop animate-enter"
+          className="pointer-events-auto max-w-[min(420px,100%)] animate-toast rounded-m bg-ink-dark px-3.5 py-2 text-small text-ink-inverse shadow-float ring-1 ring-white/10"
         >
           {item.message}
         </div>

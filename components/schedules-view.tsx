@@ -3,7 +3,10 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { CalendarIcon } from "@/components/icons";
 import { Modal, ModalButton } from "@/components/modal";
+import { Select } from "@/components/select";
+import { TimePicker } from "@/components/time-picker";
 import { showToast } from "@/components/toast";
 import { AGENTS, type AgentKey } from "@/lib/agents";
 import { relativeTime } from "@/lib/format";
@@ -130,30 +133,40 @@ export function SchedulesView({
 
   return (
     <div className="mx-auto w-full max-w-[1000px] px-4 py-6 md:px-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="animate-rise flex items-center justify-between gap-4">
         <p className="text-body text-ink-secondary">
           定时任务会在固定周期自动触发同一套多 Agent 流程，支持直接执行与 Macro 拆解两种模式。
         </p>
         <button
           type="button"
           onClick={() => setCreating(true)}
-          className="h-9 shrink-0 rounded-m bg-brand px-3.5 text-body-strong text-white transition-colors duration-120 hover:bg-brand-hover"
+          className="press h-9 shrink-0 rounded-m bg-gradient-to-b from-[#5b7bff] to-brand px-3.5 text-body-strong text-white shadow-brand hover:to-brand-hover"
         >
           + 新建任务
         </button>
       </div>
 
       {initial.length === 0 ? (
-        <div className="mt-6 rounded-l border-[.5px] border-line-subtle bg-surface-elevated p-10 text-center shadow-card">
-          <p className="text-body-strong text-ink-primary">还没有定时任务</p>
+        <div className="mt-6 animate-rise rounded-l border-[.5px] border-line-subtle bg-surface-elevated p-10 text-center shadow-card [animation-delay:80ms]">
+          <span className="mx-auto grid h-11 w-11 place-items-center rounded-full bg-surface-secondary text-ink-tertiary shadow-rim">
+            <CalendarIcon size={20} />
+          </span>
+          <p className="mt-3 text-body-strong text-ink-primary">还没有定时任务</p>
           <p className="mt-1 text-small text-ink-secondary">创建一个让团队自动开工。</p>
+          <button
+            type="button"
+            onClick={() => setCreating(true)}
+            className="press mt-4 h-8 rounded-m bg-surface-secondary px-3 text-small font-medium text-ink-primary shadow-rim hover:bg-hover"
+          >
+            创建第一个定时任务
+          </button>
         </div>
       ) : isMobile ? (
-        <div className="mt-4 space-y-2" data-testid="schedule-cards">
+        <div className="stagger mt-4 space-y-2" data-testid="schedule-cards">
           {initial.map((schedule) => (
             <article
               key={schedule.id}
-              className="rounded-l border-[.5px] border-line-subtle bg-surface-elevated p-3 shadow-card"
+              className="hover-lift rounded-l border-[.5px] border-line-subtle bg-surface-elevated p-3 shadow-card hover:shadow-pop"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
@@ -167,12 +180,12 @@ export function SchedulesView({
                   aria-label={`${schedule.enabled ? "关闭" : "开启"}「${schedule.name}」`}
                   onClick={() => void toggle(schedule)}
                   disabled={busyId === schedule.id}
-                  className={`mt-1 inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors duration-120 ${
+                  className={`press mt-1 inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 shadow-[inset_0_1px_2px_rgba(12,12,12,.12)] ${
                     schedule.enabled ? "bg-brand" : "bg-line-strong"
                   }`}
                 >
                   <span
-                    className={`h-4 w-4 rounded-full bg-white shadow-card transition-transform duration-120 ${
+                    className={`h-4 w-4 rounded-full bg-white shadow-card transition-transform duration-200 ease-out-quint ${
                       schedule.enabled ? "translate-x-4" : ""
                     }`}
                   />
@@ -188,7 +201,7 @@ export function SchedulesView({
                   type="button"
                   onClick={() => void runNow(schedule)}
                   disabled={busyId === schedule.id}
-                  className="h-8 rounded-m bg-surface-secondary px-2.5 text-caption font-medium text-ink-primary disabled:opacity-50"
+                  className="press h-8 rounded-m bg-surface-secondary px-2.5 text-caption font-medium text-ink-primary shadow-rim hover:bg-hover disabled:opacity-50"
                 >
                   立即执行
                 </button>
@@ -199,7 +212,7 @@ export function SchedulesView({
                   >
                     ⋯
                   </summary>
-                  <div className="absolute right-0 top-full z-50 mt-1 w-36 rounded-l bg-surface-elevated p-1 shadow-pop">
+                  <div className="absolute right-0 top-full z-50 mt-1 w-36 origin-top-right animate-pop rounded-l bg-surface-elevated p-1 shadow-float ring-1 ring-line-subtle">
                     <button
                       type="button"
                       onClick={() => setEditing(schedule)}
@@ -221,7 +234,7 @@ export function SchedulesView({
           ))}
         </div>
       ) : (
-        <div className="mt-5 overflow-x-auto rounded-l border-[.5px] border-line-subtle bg-surface-elevated shadow-card">
+        <div className="surface-card mt-5 overflow-x-auto rounded-l border-[.5px] border-line-subtle shadow-card">
           <table className="w-full min-w-[720px] border-collapse text-small">
             <thead>
               <tr className="h-10 bg-surface-secondary text-left text-caption font-medium text-ink-secondary">
@@ -236,7 +249,7 @@ export function SchedulesView({
             </thead>
             <tbody>
               {initial.map((schedule) => (
-                <tr key={schedule.id} className="h-[52px] border-t-[.5px] border-line-subtle">
+                <tr key={schedule.id} className="h-[52px] border-t-[.5px] border-line-subtle transition-colors duration-120 hover:bg-hover">
                   <td className="max-w-[220px] px-4">
                     <span className="block truncate text-body-strong text-ink-primary">{schedule.name}</span>
                     <span className="block truncate text-caption text-ink-tertiary">{schedule.inputText}</span>
@@ -244,10 +257,10 @@ export function SchedulesView({
                   <td className="px-3 text-ink-secondary">{schedule.projectName ?? "无项目"}</td>
                   <td className="px-3">
                     <span
-                      className={`rounded-full px-2 py-0.5 text-caption ${
+                      className={`rounded-full px-2 py-0.5 text-caption font-medium ${
                         schedule.mode === "decompose"
-                          ? "bg-brand-tint8 text-brand-text"
-                          : "bg-surface-tertiary text-ink-secondary"
+                          ? "bg-brand-tint8 text-brand-text ring-1 ring-inset ring-brand-tint12"
+                          : "bg-surface-tertiary text-ink-secondary ring-1 ring-inset ring-line-subtle"
                       }`}
                     >
                       {schedule.mode === "decompose" ? "Macro 拆解" : "直接执行"}
@@ -263,12 +276,12 @@ export function SchedulesView({
                       aria-label={`${schedule.enabled ? "关闭" : "开启"}「${schedule.name}」`}
                       onClick={() => void toggle(schedule)}
                       disabled={busyId === schedule.id}
-                      className={`inline-flex h-5 w-9 items-center rounded-full p-0.5 transition-colors duration-120 ${
+                      className={`press inline-flex h-5 w-9 items-center rounded-full p-0.5 shadow-[inset_0_1px_2px_rgba(12,12,12,.12)] ${
                         schedule.enabled ? "bg-brand" : "bg-line-strong"
                       }`}
                     >
                       <span
-                        className={`h-4 w-4 rounded-full bg-white shadow-card transition-transform duration-120 ${
+                        className={`h-4 w-4 rounded-full bg-white shadow-card transition-transform duration-200 ease-out-quint ${
                           schedule.enabled ? "translate-x-4" : ""
                         }`}
                       />
@@ -279,21 +292,21 @@ export function SchedulesView({
                       type="button"
                       onClick={() => void runNow(schedule)}
                       disabled={busyId === schedule.id}
-                      className="rounded-m px-1.5 py-0.5 text-caption text-ink-secondary hover:bg-hover hover:text-ink-primary disabled:opacity-50"
+                      className="press rounded-m px-1.5 py-0.5 text-caption text-ink-secondary hover:bg-hover hover:text-ink-primary disabled:opacity-50"
                     >
                       立即执行
                     </button>
                     <button
                       type="button"
                       onClick={() => setEditing(schedule)}
-                      className="ml-1 rounded-m px-1.5 py-0.5 text-caption text-ink-secondary hover:bg-hover hover:text-ink-primary"
+                      className="press ml-1 rounded-m px-1.5 py-0.5 text-caption text-ink-secondary hover:bg-hover hover:text-ink-primary"
                     >
                       编辑
                     </button>
                     <button
                       type="button"
                       onClick={() => setDeleteTarget(schedule)}
-                      className="ml-1 rounded-m px-1.5 py-0.5 text-caption text-danger hover:bg-danger-tint"
+                      className="press ml-1 rounded-m px-1.5 py-0.5 text-caption text-danger hover:bg-danger-tint"
                     >
                       删除
                     </button>
@@ -475,20 +488,23 @@ function ScheduleDialog({
         </div>
         <div>
           <label htmlFor="schedule-project" className="text-small font-medium text-ink-primary">项目</label>
-          <select
+          <Select
             id="schedule-project"
             value={projectId}
-            onChange={(event) => setProjectId(event.target.value)}
-            className="mt-1.5 h-10 w-full rounded-m bg-surface-tertiary px-3 text-body shadow-rim focus:shadow-focus"
-          >
-            <option value="">无项目</option>
-            {projects.map((project) => (
-              <option key={project.id} value={project.id} disabled={project.folderStatus !== "ok"}>
-                {project.name}
-                {project.folderStatus !== "ok" ? "（文件夹不可用）" : ""}
-              </option>
-            ))}
-          </select>
+            onChange={setProjectId}
+            className="mt-1.5 w-full text-body"
+            options={[
+              { value: "", label: "无项目" },
+              ...projects.map((project) => ({
+                value: project.id,
+                label:
+                  project.folderStatus === "ok"
+                    ? project.name
+                    : `${project.name}（文件夹不可用）`,
+                disabled: project.folderStatus !== "ok",
+              })),
+            ]}
+          />
         </div>
         <div>
           <span className="text-small font-medium text-ink-primary">执行模式</span>
@@ -511,18 +527,16 @@ function ScheduleDialog({
         {mode === "direct" ? (
           <div>
             <label htmlFor="schedule-agent" className="text-small font-medium text-ink-primary">执行角色</label>
-            <select
+            <Select
               id="schedule-agent"
               value={agent}
-              onChange={(event) => setAgent(event.target.value as Exclude<AgentKey, "macro">)}
-              className="mt-1.5 h-10 w-full rounded-m bg-surface-tertiary px-3 text-body shadow-rim focus:shadow-focus"
-            >
-              {WORKERS.map((key) => (
-                <option key={key} value={key}>
-                  {AGENTS[key].name} · {AGENTS[key].role}
-                </option>
-              ))}
-            </select>
+              onChange={(next) => setAgent(next as Exclude<AgentKey, "macro">)}
+              className="mt-1.5 w-full"
+              options={WORKERS.map((key) => ({
+                value: key,
+                label: `${AGENTS[key].name} · ${AGENTS[key].role}`,
+              }))}
+            />
           </div>
         ) : null}
         <div>
@@ -541,16 +555,17 @@ function ScheduleDialog({
         <div>
           <span className="text-small font-medium text-ink-primary">触发频率</span>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <select
-              aria-label="触发频率"
+            <Select
+              ariaLabel="触发频率"
               value={frequency}
-              onChange={(event) => setFrequency(event.target.value as "hourly" | "daily" | "weekly")}
-              className="h-10 rounded-m bg-surface-tertiary px-3 text-body shadow-rim focus:shadow-focus"
-            >
-              <option value="hourly">每小时</option>
-              <option value="daily">每天</option>
-              <option value="weekly">每周</option>
-            </select>
+              onChange={(next) => setFrequency(next as "hourly" | "daily" | "weekly")}
+              className="w-28"
+              options={[
+                { value: "hourly", label: "每小时" },
+                { value: "daily", label: "每天" },
+                { value: "weekly", label: "每周" },
+              ]}
+            />
             {frequency === "hourly" ? (
               <label className="flex items-center gap-1 text-small text-ink-secondary">
                 第
@@ -561,31 +576,24 @@ function ScheduleDialog({
                   max={59}
                   value={minute}
                   onChange={(event) => setMinute(event.target.value)}
-                  className="h-10 w-16 rounded-m bg-surface-tertiary px-2 text-body shadow-rim"
+                  className="h-10 w-16 rounded-m bg-surface-tertiary px-2 text-body shadow-rim focus:shadow-focus"
                 />
                 分
               </label>
             ) : null}
             {frequency === "weekly" ? (
-              <select
-                aria-label="星期"
+              <Select
+                ariaLabel="星期"
                 value={weekday}
-                onChange={(event) => setWeekday(event.target.value)}
-                className="h-10 rounded-m bg-surface-tertiary px-3 text-body shadow-rim"
-              >
-                {["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map((label, index) => (
-                  <option key={label} value={index}>{label}</option>
-                ))}
-              </select>
+                onChange={setWeekday}
+                className="w-24"
+                options={["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map(
+                  (label, index) => ({ value: String(index), label }),
+                )}
+              />
             ) : null}
             {frequency !== "hourly" ? (
-              <input
-                aria-label="时间"
-                type="time"
-                value={time}
-                onChange={(event) => setTime(event.target.value)}
-                className="h-10 rounded-m bg-surface-tertiary px-3 text-body shadow-rim"
-              />
+              <TimePicker ariaLabel="时间" value={time} onChange={setTime} />
             ) : null}
           </div>
         </div>

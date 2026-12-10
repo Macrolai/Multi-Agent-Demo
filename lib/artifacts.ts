@@ -148,6 +148,9 @@ export interface WriteArtifactInput {
   seq: number;
   purpose: string;
   contentMd: string;
+  /** 阶段 1：产物写入可关联到具体 Attempt 与业务 correlation。 */
+  attemptId?: string | null;
+  correlationId?: string | null;
   /** Used when retrying an existing Artifact so its path never changes. */
   forcedRelativePath?: string | null;
 }
@@ -322,6 +325,8 @@ export async function writeArtifact(
     appendEvent(db, input.runId, "artifact.failed", {
       agentKey: input.agentKey,
       taskId: input.taskId,
+      attemptId: input.attemptId ?? null,
+      correlationId: input.correlationId ?? null,
       payload: { artifact_id: failed.id, relative_path: relativePath, error_code: "folder_unavailable" },
     });
     return failed;
@@ -360,6 +365,8 @@ export async function writeArtifact(
       appendEvent(db, input.runId, "artifact.written", {
         agentKey: input.agentKey,
         taskId: input.taskId,
+        attemptId: input.attemptId ?? null,
+        correlationId: input.correlationId ?? null,
         payload: { artifact_id: written.id, relative_path: relativePath, agent_key: input.agentKey },
       });
       return written;
@@ -411,6 +418,8 @@ export async function writeArtifact(
   appendEvent(db, input.runId, "artifact.failed", {
     agentKey: input.agentKey,
     taskId: input.taskId,
+    attemptId: input.attemptId ?? null,
+    correlationId: input.correlationId ?? null,
     payload: {
       artifact_id: failed.id,
       relative_path: relativePath,

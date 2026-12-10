@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SchedulesView } from "@/components/schedules-view";
@@ -108,5 +108,74 @@ describe("schedules view", () => {
       target_agent_key: "martin",
       frequency: "daily",
     });
+  });
+
+  it("drives the custom dropdowns and time picker when creating a schedule", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue(response({ data: { ...SCHEDULE, id: "sch_new" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <SchedulesView
+        initial={[]}
+        projects={[{ id: "prj_1", name: "官网改版", folderStatus: "ok" }]}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "+ 新建任务" }));
+    await user.type(screen.getByLabelText("名称"), "周报");
+    await user.type(screen.getByLabelText("输入上下文"), "汇总本周进展");
+
+    await user.click(screen.getByRole("combobox", { name: "项目" }));
+    await user.click(screen.getByRole("option", { name: "官网改版" }));
+
+    await user.click(screen.getByRole("combobox", { name: "触发频率" }));
+    const frequencyList = screen.getByRole("listbox", { name: "触发频率" });
+    expect(frequencyList.closest("[data-modal-panel]")).toBeNull();
+    expect(frequencyList).toHaveAttribute("data-floating-root");
+    await user.click(within(frequencyList).getByRole("option", { name: "每周" }));
+
+    await user.click(screen.getByRole("combobox", { name: "星期" }));
+    await user.click(screen.getByRole("option", { name: "周三" }));
+
+    await user.click(screen.getByRole("combobox", { name: "时间" }));
+    await user.click(
+      within(screen.getByRole("listbox", { name: "小时" })).getByRole("option", { name: "10" }),
+    );
+    await user.click(
+      within(screen.getByRole("listbox", { name: "分钟" })).getByRole("option", { name: "30" }),
+    );
+    expect(screen.getByRole("combobox", { name: "时间" })).toHaveTextContent("10:30");
+
+    await user.click(screen.getByRole("button", { name: "保存并启用" }));
+
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(body).toMatchObject({
+      project_id: "prj_1",
+      frequency: "weekly",
+      at: "3,10:30",
+    });
+  });
+
+  it("supports keyboard selection in the custom dropdowns and time picker", async () => {
+    const user = userEvent.setup();
+    render(<SchedulesView initial={[]} projects={[]} />);
+    await user.click(screen.getByRole("button", { name: "+ 新建任务" }));
+
+    const frequency = screen.getByRole("combobox", { name: "触发频率" });
+    await user.click(frequency);
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(frequency).toHaveTextContent("每周");
+
+    const weekday = screen.getByRole("combobox", { name: "星期" });
+    await user.click(weekday);
+    await user.keyboard("{End}{Enter}");
+    expect(weekday).toHaveTextContent("周六");
+
+    const time = screen.getByRole("combobox", { name: "时间" });
+    await user.click(time);
+    await user.keyboard("{ArrowUp}{Enter}");
+    await user.keyboard("{ArrowUp}{Enter}");
+    expect(time).toHaveTextContent("10:01");
   });
 });

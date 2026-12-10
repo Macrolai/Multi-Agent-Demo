@@ -11,4 +11,5 @@ process.env.ATOMS_UPLOADS_DIR = path.join(os.tmpdir(), "atoms-test-uploads");
 
 afterEach(() => {
   if (typeof document !== "undefined") cleanup();
+  if (typeof window !== "undefined") window.localStorage.clear();
 });

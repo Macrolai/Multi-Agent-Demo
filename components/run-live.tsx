@@ -7,9 +7,11 @@ import { Markdown } from "@/components/markdown";
 
 type LiveEventType =
   | "run.started"
+  | "run.planning"
   | "plan.created"
   | "agent.started"
   | "agent.delta"
+  | "agent.thinking"
   | "agent.message"
   | "task.completed"
   | "task.failed"
@@ -34,6 +36,11 @@ interface PlanTask {
   title: string;
   assigneeKey: Exclude<AgentKey, "macro">;
   status: string;
+  goal?: string | null;
+  rationale?: string | null;
+  instructions?: string | null;
+  acceptanceCriteria?: string[];
+  dependsOn?: string[];
 }
 
 const TERMINAL = new Set(["run.completed", "run.failed", "run.cancelled"]);
@@ -60,10 +67,32 @@ function eventDescription(event: LiveEvent): string {
   switch (event.type) {
     case "run.started":
       return "收到目标，开始拆解";
+    case "run.planning":
+      return "Macro 正在根据需求规划任务";
+    case "context.ready":
+      return "上下文已装配";
+    case "context.warning":
+      return `上下文警告：${String(payload.message ?? "")}`;
     case "plan.created":
       return String(payload.title ?? "完成拆解");
     case "agent.started":
-      return `开始：${String(payload.title ?? "任务")}`;
+      return `开始：${String(payload.title ?? "任务")}${
+        typeof payload.attemptNo === "number" && payload.attemptNo > 1
+          ? `（第 ${payload.attemptNo} 次尝试）`
+          : ""
+      }`;
+    case "attempt.failed":
+      return `尝试失败，准备重试${payload.error_class ? `（${String(payload.error_class)}）` : ""}`;
+    case "attempt.lost":
+      return "执行者失联，已回收租约";
+    case "attempt.fenced":
+      return "旧执行者提交被拒绝";
+    case "run.resumed":
+      return "检测到未完成执行，从任务边界恢复";
+    case "run.cancel_requested":
+      return "收到停止请求";
+    case "agent.thinking":
+      return "正在思考";
     case "agent.message":
       return "输出完成";
     case "task.completed":
@@ -72,6 +101,14 @@ function eventDescription(event: LiveEvent): string {
       return `失败：${String(payload.message ?? "未知错误")}`;
     case "task.skipped":
       return `已跳过：${String(payload.reason ?? "")}`;
+    case "message.handoff":
+      return `已向 ${String(payload.toAgent ?? "下游")} 交接上游产出`;
+    case "message.consumed":
+      return `收到上游交接（${String(payload.count ?? 0)} 条）`;
+    case "message.acknowledged":
+      return "上游交接已确认";
+    case "message.dead_letter":
+      return `交接消息进入死信（${String(payload.count ?? 0)} 条）`;
     case "run.summarizing":
       return "正在汇总结果";
     case "run.completed":
@@ -156,43 +193,86 @@ export function RunLive({
 
   const planEvent = events.find((event) => event.type === "plan.created");
   const planTasks = (planEvent?.payload.tasks as PlanTask[] | undefined) ?? [];
+  const planSource = (planEvent?.payload.source as string | undefined) ?? null;
+  const fallbackReason = (planEvent?.payload.fallbackReason as string | undefined) ?? null;
+  const planTaskTitles = new Map(planTasks.map((task) => [task.id, task.title]));
   const taskStatus = new Map<string, string>();
+  const taskAttemptNo = new Map<string, number>();
   for (const task of planTasks) taskStatus.set(task.id, "todo");
   for (const event of events) {
     if (!event.taskId) continue;
-    if (event.type === "agent.started") taskStatus.set(event.taskId, "running");
+    if (event.type === "agent.started") {
+      taskStatus.set(event.taskId, "running");
+      const attemptNo = event.payload.attemptNo;
+      if (typeof attemptNo === "number") taskAttemptNo.set(event.taskId, attemptNo);
+    }
     if (event.type === "task.completed") taskStatus.set(event.taskId, "done");
     if (event.type === "task.failed") taskStatus.set(event.taskId, "failed");
     if (event.type === "task.skipped") taskStatus.set(event.taskId, "skipped");
   }
 
-  const outputs: { agentKey: string; taskId: string | null; text: string; live: boolean }[] = [];
+  const outputs: {
+    agentKey: string;
+    taskId: string | null;
+    text: string;
+    thinking: string;
+    live: boolean;
+  }[] = [];
   const deltas = new Map<string, { agentKey: string; text: string }>();
+  const thinkings = new Map<string, { agentKey: string; text: string }>();
   for (const event of events) {
+    // 新的 Attempt 开始后，重试不再拼接上一次失败尝试的增量文本。
+    if (
+      event.type === "agent.started" &&
+      event.taskId &&
+      typeof event.payload.attemptNo === "number" &&
+      event.payload.attemptNo > 1
+    ) {
+      deltas.delete(event.taskId);
+      thinkings.delete(event.taskId);
+    }
     if (event.type === "agent.delta") {
       const key = event.taskId ?? event.agentKey ?? "macro";
       const current = deltas.get(key) ?? { agentKey: event.agentKey ?? "macro", text: "" };
       current.text += String(event.payload.text ?? "");
       deltas.set(key, current);
     }
+    if (event.type === "agent.thinking") {
+      const key = event.taskId ?? event.agentKey ?? "macro";
+      const current = thinkings.get(key) ?? { agentKey: event.agentKey ?? "macro", text: "" };
+      current.text += String(event.payload.text ?? "");
+      thinkings.set(key, current);
+    }
     if (event.type === "agent.message" && event.agentKey !== "macro") {
+      const key = event.taskId ?? event.agentKey ?? "macro";
       outputs.push({
         agentKey: event.agentKey ?? "macro",
         taskId: event.taskId,
         text: String(event.payload.text ?? ""),
+        thinking:
+          String(event.payload.thinking ?? "") || thinkings.get(key)?.text || "",
         live: false,
       });
     }
   }
   if (running) {
-    for (const [key, delta] of deltas) {
-      if (!outputs.some((output) => (output.taskId ?? output.agentKey) === key)) {
-        outputs.push({ agentKey: delta.agentKey, taskId: key, text: delta.text, live: true });
-      }
+    const keys = new Set([...deltas.keys(), ...thinkings.keys()]);
+    for (const key of keys) {
+      if (outputs.some((output) => (output.taskId ?? output.agentKey) === key)) continue;
+      const delta = deltas.get(key);
+      const thinking = thinkings.get(key);
+      outputs.push({
+        agentKey: delta?.agentKey ?? thinking?.agentKey ?? "macro",
+        taskId: key,
+        text: delta?.text ?? "",
+        thinking: thinking?.text ?? "",
+        live: true,
+      });
     }
   }
 
   const summary = (terminal?.payload.summary as string | undefined) ?? null;
+  const summaryThinking = (terminal?.payload.thinking as string | undefined) ?? "";
   const startedAt = events[0]?.createdAt ?? null;
   const lastAt = events.at(-1)?.createdAt ?? startedAt;
   const elapsed = startedAt
@@ -205,10 +285,14 @@ export function RunLive({
       )
     : 0;
 
-  const timeline = events.filter((event) => event.type !== "agent.delta");
+  const timeline = events.filter(
+    (event) => event.type !== "agent.delta" && event.type !== "agent.thinking",
+  );
   const collapsible = timeline.length > 6 || elapsed > 30;
   const showTimeline = expanded ?? !collapsible;
-  const currentEvent = [...events].reverse().find((event) => event.type !== "agent.delta");
+  const currentEvent = [...events]
+    .reverse()
+    .find((event) => event.type !== "agent.delta" && event.type !== "agent.thinking");
   const currentText = currentEvent ? eventDescription(currentEvent) : "等待团队开始";
   const steps = timeline.length;
 
@@ -247,7 +331,10 @@ export function RunLive({
         ? "bg-ink-tertiary"
         : status === "done"
           ? "bg-success"
-          : "bg-brand animate-pulse";
+          : "bg-brand live-ring";
+
+  const doneCount = planTasks.filter((task) => taskStatus.get(task.id) === "done").length;
+  const progress = planTasks.length > 0 ? doneCount / planTasks.length : 0;
 
   return (
     <div className="space-y-3" aria-live="polite">
@@ -272,11 +359,22 @@ export function RunLive({
             stroke="currentColor"
             strokeWidth="1.3"
             strokeLinecap="round"
-            className={`ml-auto shrink-0 transition-transform duration-180 ${showTimeline ? "rotate-180" : ""}`}
+            className={`ml-auto shrink-0 transition-transform duration-200 ease-out-quint ${showTimeline ? "rotate-180" : ""}`}
           >
             <path d="m3.5 6 4.5 4.5L12.5 6" />
           </svg>
         </button>
+
+        {running ? (
+          <div className="h-[2px] w-full overflow-hidden bg-brand-tint8" aria-hidden>
+            <div
+              className={`h-full bg-gradient-to-r from-[#5b7bff] to-brand transition-[width] duration-500 ease-out-quint ${
+                planTasks.length === 0 ? "w-1/3 animate-pulse" : ""
+              }`}
+              style={planTasks.length > 0 ? { width: `${Math.max(4, progress * 100)}%` } : undefined}
+            />
+          </div>
+        ) : null}
 
         {showTimeline ? (
           <div className="max-h-[240px] space-y-1 overflow-y-auto px-3 py-2 md:max-h-none">
@@ -292,7 +390,7 @@ export function RunLive({
             {timeline.slice(-visibleTimeline).map((event) => (
               <div
                 key={event.seq}
-                className="flex items-center gap-2 border-l border-line-subtle pl-2 text-caption"
+                className="flex animate-enter items-center gap-2 rounded-r-s border-l border-line-subtle py-0.5 pl-2 text-caption transition-colors duration-120 hover:border-brand-tint30 hover:bg-hover"
               >
                 <span className="w-14 shrink-0 font-mono text-ink-tertiary">
                   {formatTime(event.createdAt)}
@@ -313,51 +411,114 @@ export function RunLive({
       </div>
 
       {planTasks.length > 0 ? (
-        <div className="rounded-l border-[.5px] border-brand-tint12 bg-surface-elevated p-3 shadow-card">
-          <p className="text-body-strong text-ink-primary">
-            {String(planEvent?.payload.title ?? `我把目标拆成 ${planTasks.length} 项`)}
-          </p>
-          <ul className="mt-1.5 space-y-0.5">
+        <div className="surface-card rounded-l border-[.5px] border-brand-tint12 p-3 shadow-card transition-shadow duration-200 ease-out-quint hover:shadow-pop">
+          <div className="flex items-baseline justify-between gap-3">
+            <p className="text-body-strong text-ink-primary">
+              {String(planEvent?.payload.title ?? `我把目标拆成 ${planTasks.length} 项`)}
+            </p>
+            <span className="shrink-0 text-caption tabular-nums text-ink-tertiary">
+              {doneCount}/{planTasks.length}
+            </span>
+          </div>
+          <div className="mt-2 h-1 overflow-hidden rounded-full bg-brand-tint8" aria-hidden>
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#5b7bff] to-brand transition-[width] duration-500 ease-out-quint"
+              style={{ width: `${progress * 100}%` }}
+            />
+          </div>
+          {planSource === "fallback" ? (
+            <p className="mt-2 rounded-m bg-surface-secondary px-2.5 py-1.5 text-caption text-ink-secondary">
+              Macro 动态规划未完成，已降级为离线规则
+              {fallbackReason ? `：${fallbackReason}` : ""}
+            </p>
+          ) : null}
+          <ul className="stagger mt-2 space-y-0.5">
             {planTasks.map((task, index) => {
               const state = taskStatus.get(task.id) ?? "todo";
+              const waitingDependency =
+                state === "todo" &&
+                (task.dependsOn ?? []).some(
+                  (dependency) => taskStatus.get(dependency) !== "done",
+                );
+              const attemptNo = taskAttemptNo.get(task.id) ?? 0;
+              const hasDetails = Boolean(
+                task.goal ||
+                  task.rationale ||
+                  task.instructions ||
+                  task.acceptanceCriteria?.length ||
+                  task.dependsOn?.length,
+              );
               return (
-                <li key={task.id} className="flex h-8 items-center gap-2 text-small">
-                  <span className="w-5 shrink-0 font-mono text-caption text-ink-tertiary">
-                    {index + 1}
-                  </span>
-                  <span
-                    className={`min-w-0 flex-1 truncate ${
-                      state === "done" ? "text-ink-secondary line-through" : "text-ink-primary"
-                    }`}
-                  >
-                    {AGENTS[task.assigneeKey].name} · {task.title}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1 text-caption">
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        state === "done"
-                          ? "bg-success"
-                          : state === "running"
-                            ? "bg-brand animate-pulse"
-                            : state === "failed"
-                              ? "bg-danger"
-                              : state === "skipped"
-                                ? "bg-ink-tertiary"
-                                : "bg-line-strong"
-                      }`}
-                    />
-                    <span className="text-ink-secondary">
-                      {state === "done"
-                        ? "完成"
-                        : state === "running"
-                          ? "进行中"
-                          : state === "failed"
-                            ? "失败"
-                            : state === "skipped"
-                              ? "已跳过"
-                              : "待开始"}
+                <li key={task.id} className="-mx-1 rounded-m px-1 text-small transition-colors duration-120 hover:bg-hover">
+                  <div className="flex h-8 items-center gap-2">
+                    <span className="w-5 shrink-0 font-mono text-caption text-ink-tertiary">
+                      {index + 1}
                     </span>
-                  </span>
+                    <span
+                      className={`min-w-0 flex-1 truncate transition-colors duration-200 ${
+                        state === "done" ? "text-ink-secondary line-through" : "text-ink-primary"
+                      }`}
+                    >
+                      {AGENTS[task.assigneeKey].name} · {task.title}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1 text-caption">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full transition-colors duration-200 ${
+                          state === "done"
+                            ? "bg-success"
+                            : state === "running"
+                              ? "bg-brand live-ring"
+                              : state === "failed"
+                                ? "bg-danger"
+                                : state === "skipped"
+                                  ? "bg-ink-tertiary"
+                                  : "bg-line-strong"
+                        }`}
+                      />
+                      <span className="text-ink-secondary">
+                        {state === "done"
+                          ? "完成"
+                          : state === "running"
+                            ? "进行中"
+                            : state === "failed"
+                              ? "失败"
+                              : state === "skipped"
+                                ? "已跳过"
+                                : waitingDependency
+                                  ? "等待依赖"
+                                  : "待开始"}
+                        {attemptNo > 1 ? ` · 第 ${attemptNo} 次` : ""}
+                      </span>
+                    </span>
+                  </div>
+                  {hasDetails ? (
+                    <details className="mb-1 ml-7 rounded-r-s bg-surface-secondary px-2.5 py-1.5 text-caption text-ink-secondary">
+                      <summary className="cursor-pointer select-none">分工说明</summary>
+                      <div className="mt-1 space-y-1">
+                        {task.goal ? <p>目标：{task.goal}</p> : null}
+                        {task.rationale ? <p>分工理由：{task.rationale}</p> : null}
+                        {task.instructions ? <p>执行说明：{task.instructions}</p> : null}
+                        {task.acceptanceCriteria?.length ? (
+                          <div>
+                            <p>验收标准：</p>
+                            <ul className="list-disc pl-4">
+                              {task.acceptanceCriteria.map((item) => (
+                                <li key={item}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+                        {task.dependsOn?.length ? (
+                          <p>
+                            依赖：
+                            {task.dependsOn
+                              .map((id) => planTaskTitles.get(id) ?? id)
+                              .join("、")}
+                          </p>
+                        ) : null}
+                      </div>
+                    </details>
+                  ) : null}
                 </li>
               );
             })}
@@ -369,8 +530,10 @@ export function RunLive({
         <div key={`${output.taskId ?? output.agentKey}-${index}`} className="flex gap-2.5 animate-message">
           <span
             aria-hidden
-            className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white"
-            style={{ backgroundColor: agentColor(output.agentKey) }}
+            className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white shadow-card ring-2 ring-surface-base"
+            style={{
+              background: `linear-gradient(145deg, ${agentColor(output.agentKey)}, ${agentColor(output.agentKey)}cc)`,
+            }}
           >
             {agentName(output.agentKey).slice(0, 1)}
           </span>
@@ -381,10 +544,25 @@ export function RunLive({
                 {output.live ? "正在输出" : "已完成"}
               </span>
             </p>
-            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3 py-3 shadow-card md:px-3.5">
+            <div className="surface-card mt-1 rounded-l border-[.5px] border-line-subtle px-3 py-3 shadow-card transition-shadow duration-200 ease-out-quint hover:shadow-pop md:px-3.5">
+              {output.thinking ? (
+                <details
+                  open={output.live || undefined}
+                  className="mb-2 rounded-r-s bg-surface-secondary px-2.5 py-1.5"
+                >
+                  <summary className="cursor-pointer select-none text-caption text-ink-secondary">
+                    思考过程
+                  </summary>
+                  <div className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-5 text-ink-secondary">
+                    {output.thinking}
+                  </div>
+                </details>
+              ) : output.live ? (
+                <p className="mb-1 text-caption text-ink-tertiary">正在思考…</p>
+              ) : null}
               <Markdown text={output.text} />
               {output.live ? (
-                <span className="ml-0.5 inline-block h-4 w-1 animate-pulse bg-brand align-text-bottom" />
+                <span className="ml-0.5 inline-block h-4 w-1 animate-caret rounded-full bg-brand align-text-bottom" />
               ) : null}
             </div>
           </div>
@@ -395,8 +573,10 @@ export function RunLive({
         <div className="flex gap-2.5 animate-message">
           <span
             aria-hidden
-            className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white"
-            style={{ backgroundColor: AGENTS.macro.color }}
+            className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white shadow-card ring-2 ring-surface-base"
+            style={{
+              background: `linear-gradient(145deg, ${AGENTS.macro.color}, ${AGENTS.macro.color}cc)`,
+            }}
           >
             M
           </span>
@@ -407,7 +587,17 @@ export function RunLive({
                 {status === "failed" ? "失败汇总" : status === "cancelled" ? "停止汇总" : "执行汇总"}
               </span>
             </p>
-            <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3 py-3 shadow-card md:px-3.5">
+            <div className="surface-card mt-1 rounded-l border-[.5px] border-line-subtle px-3 py-3 shadow-card md:px-3.5">
+              {summaryThinking ? (
+                <details className="mb-2 rounded-r-s bg-surface-secondary px-2.5 py-1.5">
+                  <summary className="cursor-pointer select-none text-caption text-ink-secondary">
+                    思考过程
+                  </summary>
+                  <div className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-5 text-ink-secondary">
+                    {summaryThinking}
+                  </div>
+                </details>
+              ) : null}
               <Markdown text={summary} />
             </div>
           </div>
@@ -420,7 +610,7 @@ export function RunLive({
             type="button"
             onClick={() => void stop()}
             disabled={stopping}
-            className="h-8 rounded-m px-3 text-small text-ink-secondary shadow-rim transition-colors duration-120 hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+            className="press h-8 rounded-m px-3 text-small text-ink-secondary shadow-rim hover:bg-hover hover:text-ink-primary disabled:opacity-60"
           >
             {stopping ? "正在停止…" : "停止执行"}
           </button>
@@ -433,7 +623,7 @@ export function RunLive({
           type="button"
           onClick={() => void retry()}
           disabled={retrying}
-          className="h-8 rounded-m bg-brand px-3 text-body-strong text-white transition-colors duration-120 hover:bg-brand-hover disabled:opacity-60"
+          className="press h-8 rounded-m bg-brand px-3 text-body-strong text-white shadow-brand hover:bg-brand-hover disabled:opacity-60"
         >
           {retrying ? "重试中…" : "重试"}
         </button>

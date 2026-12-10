@@ -46,11 +46,21 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         messageCount: conversation.messageCount,
       })),
   }));
+  const sidebarChats = listConversations(db, { limit: 30, standalone: true }).map(
+    (conversation) => ({
+      id: conversation.id,
+      title: conversation.title,
+      updatedAt: conversation.updatedAt,
+      messageCount: conversation.messageCount,
+    }),
+  );
 
   return (
     <html lang="zh-CN" className={`${sans.variable} ${mono.variable}`}>
       <body>
-        <AppShell projects={sidebarProjects}>{children}</AppShell>
+        <AppShell projects={sidebarProjects} chats={sidebarChats}>
+          {children}
+        </AppShell>
         <Toaster />
       </body>
     </html>

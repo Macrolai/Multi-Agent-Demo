@@ -29,13 +29,36 @@ const views = [
   { name: "schedules-375", url: "/schedules", width: 375, height: 812 },
 ];
 
+async function login() {
+  const response = await fetch(`${base}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      username: process.env.ATOMS_LOGIN_USERNAME ?? "atoms",
+      password: process.env.ATOMS_LOGIN_PASSWORD ?? "atoms",
+    }),
+  });
+  const raw = response.headers.getSetCookie?.()[0] ?? response.headers.get("set-cookie");
+  const cookie = raw?.split(";")[0];
+  if (!response.ok || !cookie) {
+    throw new Error("login failed; check ATOMS_LOGIN_USERNAME / ATOMS_LOGIN_PASSWORD");
+  }
+  return {
+    header: cookie,
+    value: cookie.slice(cookie.indexOf("=") + 1),
+  };
+}
+
+const session = await login();
+const authHeaders = { cookie: session.header };
+
 try {
-  const projects = await fetch(`${base}/api/projects`).then((response) => response.json());
+  const projects = await fetch(`${base}/api/projects`, { headers: authHeaders }).then((response) => response.json());
   const project = projects?.data?.[0];
   if (project) {
     views.push({ name: "project-1440", url: `/projects/${project.id}`, width: 1440, height: 900 });
   }
-  const conversations = await fetch(`${base}/api/conversations?limit=1`).then((response) =>
+  const conversations = await fetch(`${base}/api/conversations?limit=1`, { headers: authHeaders }).then((response) =>
     response.json(),
   );
   const conversation = conversations?.data?.[0];
@@ -50,15 +73,20 @@ try {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 fs.mkdirSync(currentDir, { recursive: true });
 if (update) fs.mkdirSync(baselineDir, { recursive: true });
+// A per-run profile avoids lock contention with other headless Chrome sessions.
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "atoms-visual-profile-"));
 
 const chrome = spawn(
   chromePath,
   [
     "--headless=new",
     "--disable-gpu",
+    // Keep screenshots deterministic: reveal the static placeholder instead of
+    // capturing arbitrary frames of the composer's typing animation.
+    "--force-prefers-reduced-motion",
     `--remote-debugging-port=${port}`,
     "--remote-allow-origins=*",
-    `--user-data-dir=${path.join(os.tmpdir(), "atoms-visual-profile")}`,
+    `--user-data-dir=${profileDir}`,
     "--no-first-run",
     "--no-default-browser-check",
     "about:blank",
@@ -105,6 +133,16 @@ try {
     });
 
   await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Network.enable");
+  const targetUrl = new URL(base);
+  await send("Network.setCookie", {
+    name: "atoms_session",
+    value: session.value,
+    domain: targetUrl.hostname,
+    path: "/",
+    secure: targetUrl.protocol === "https:",
+  });
   const failures = [];
   for (const view of views) {
     await send("Emulation.setDeviceMetricsOverride", {
@@ -113,12 +151,20 @@ try {
       deviceScaleFactor: 1,
       mobile: view.width < 600,
     });
+    await send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
     loaded = new Promise((resolve) => (resolveLoad = resolve));
     await send("Page.navigate", { url: `${base}${view.url}` });
     await Promise.race([loaded, sleep(5000)]);
-    await sleep(900);
-    const image = await send("Page.captureScreenshot", { format: "png" });
-    const buffer = Buffer.from(image.data, "base64");
+    await sleep(1200);
+    // The native textarea caret blinks and would make screenshots flaky.
+    await send("Runtime.evaluate", {
+      expression:
+        "document.activeElement instanceof HTMLElement && document.activeElement.blur()",
+    });
+    await sleep(300);
+    const image = await send("Page.captureScreenshot", { format: "png" });    const buffer = Buffer.from(image.data, "base64");
     const hash = createHash("sha256").update(buffer).digest("hex");
     fs.writeFileSync(path.join(currentDir, `${view.name}.png`), buffer);
 
@@ -151,4 +197,9 @@ try {
   }
 } finally {
   chrome.kill();
+  try {
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  } catch {
+    // the browser may still be releasing files; the OS temp dir handles it
+  }
 }

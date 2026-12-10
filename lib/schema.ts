@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS message (
   sender_type TEXT NOT NULL,
   sender_key TEXT,
   content_md TEXT NOT NULL DEFAULT '',
+  thinking_md TEXT,
+  reply_to_message_id TEXT,
   run_id TEXT,
   created_at TEXT NOT NULL
 );
@@ -80,17 +82,28 @@ CREATE TABLE IF NOT EXISTS message_context_ref (
   PRIMARY KEY (message_id, ref_conversation_id)
 );
 
+CREATE TABLE IF NOT EXISTS message_context_ref_message (
+  message_id TEXT NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+  ref_message_id TEXT NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+  PRIMARY KEY (message_id, ref_message_id)
+);
+
 CREATE TABLE IF NOT EXISTS run (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
   trigger_type TEXT NOT NULL DEFAULT 'user',
   trigger_id TEXT,
+  trigger_message_id TEXT,
   user_input TEXT NOT NULL DEFAULT '',
   mode TEXT NOT NULL DEFAULT 'decompose',
   status TEXT NOT NULL DEFAULT 'queued',
   cancel_requested INTEGER NOT NULL DEFAULT 0,
   artifact_write_status TEXT,
+  plan_source TEXT,
+  plan_error TEXT,
   error_message TEXT,
+  orchestrator_id TEXT,
+  orchestrator_lease_until TEXT,
   started_at TEXT,
   finished_at TEXT
 );
@@ -101,6 +114,8 @@ CREATE TABLE IF NOT EXISTS run_event (
   type TEXT NOT NULL,
   agent_key TEXT,
   task_id TEXT,
+  attempt_id TEXT,
+  correlation_id TEXT,
   payload_json TEXT,
   created_at TEXT NOT NULL
 );
@@ -114,10 +129,104 @@ CREATE TABLE IF NOT EXISTS task (
   assignee_key TEXT,
   status TEXT NOT NULL DEFAULT 'todo',
   output_md TEXT,
+  goal_md TEXT,
+  rationale TEXT,
+  instructions_md TEXT,
+  acceptance_md TEXT,
+  depends_on TEXT,
+  purpose TEXT,
+  version INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  error_class TEXT,
+  error_message TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_task_order ON task(run_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS task_attempt (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  attempt_no INTEGER NOT NULL,
+  worker_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'leased',
+  error_class TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  idempotency_key TEXT NOT NULL,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  lease_until TEXT,
+  heartbeat_at TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempt_no ON task_attempt(task_id, attempt_no);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempt_idem ON task_attempt(idempotency_key);
+-- 同一 Task 任意时刻最多一个有效（leased/running）Attempt。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempt_active
+  ON task_attempt(task_id) WHERE status IN ('leased', 'running');
+
+CREATE TABLE IF NOT EXISTS task_checkpoint (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES task(id) ON DELETE CASCADE,
+  attempt_id TEXT,
+  kind TEXT NOT NULL,
+  digest TEXT,
+  payload_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_checkpoint_run ON task_checkpoint(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS side_effect_log (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES task(id) ON DELETE SET NULL,
+  attempt_id TEXT,
+  kind TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  target TEXT,
+  status TEXT NOT NULL,
+  detail_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_side_effect_key ON side_effect_log(idempotency_key);
+
+CREATE TABLE IF NOT EXISTS agent_message (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  from_agent TEXT,
+  to_agent TEXT,
+  from_task_id TEXT,
+  to_task_id TEXT,
+  kind TEXT NOT NULL DEFAULT 'event',
+  correlation_id TEXT,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  available_at TEXT,
+  consumed_at TEXT,
+  acknowledged_at TEXT,
+  dead_lettered_at TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_message_correlation ON agent_message(correlation_id);
+CREATE INDEX IF NOT EXISTS idx_agent_message_target ON agent_message(run_id, to_task_id, state);
+
+CREATE TABLE IF NOT EXISTS agent_message_delivery (
+  message_id TEXT NOT NULL REFERENCES agent_message(id) ON DELETE CASCADE,
+  consumer_id TEXT NOT NULL,
+  consumed_at TEXT NOT NULL,
+  PRIMARY KEY (message_id, consumer_id)
+);
 
 CREATE TABLE IF NOT EXISTS schedule (
   id TEXT PRIMARY KEY,
@@ -148,6 +257,45 @@ CREATE TABLE IF NOT EXISTS schedule_run (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_schedule_run_slot ON schedule_run(schedule_id, scheduled_at);
+
+CREATE TABLE IF NOT EXISTS run_context (
+  run_id TEXT PRIMARY KEY REFERENCES run(id) ON DELETE CASCADE,
+  source_message_id TEXT,
+  source TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  budget_chars INTEGER NOT NULL,
+  used_chars INTEGER NOT NULL,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL,
+  sections_json TEXT NOT NULL,
+  warnings_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS message_context_snapshot (
+  message_id TEXT PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL DEFAULT 1,
+  budget_chars INTEGER NOT NULL,
+  used_chars INTEGER NOT NULL,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL,
+  sections_json TEXT NOT NULL,
+  warnings_json TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'send',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_summary (
+  conversation_id TEXT PRIMARY KEY REFERENCES conversation(id) ON DELETE CASCADE,
+  through_message_id TEXT NOT NULL,
+  through_rowid INTEGER NOT NULL,
+  summary_md TEXT NOT NULL,
+  source_count INTEGER NOT NULL,
+  estimated_chars INTEGER NOT NULL,
+  model TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS artifact (
   id TEXT PRIMARY KEY,
@@ -190,6 +338,12 @@ CREATE TABLE IF NOT EXISTS folder_check_log (
   result TEXT NOT NULL,
   duration_ms INTEGER,
   checked_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_setting (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 `;
 

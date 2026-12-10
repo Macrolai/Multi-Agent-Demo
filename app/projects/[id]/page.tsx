@@ -24,13 +24,15 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
     <>
       <AppHeader left={<ProjectHeaderLeft project={project} />} recent={recent} />
       {usable ? null : <FolderBanner project={project} />}
-      <HomeStart
-        project={{ id: project.id, name: project.name }}
-        disabled={!usable}
-        disabledHint={
-          usable ? undefined : `${folderStatusLabel(status)}，恢复项目文件夹后才能发送`
-        }
-      />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <HomeStart
+          project={{ id: project.id, name: project.name }}
+          disabled={!usable}
+          disabledHint={
+            usable ? undefined : `${folderStatusLabel(status)}，恢复项目文件夹后才能发送`
+          }
+        />
+      </div>
     </>
   );
 }

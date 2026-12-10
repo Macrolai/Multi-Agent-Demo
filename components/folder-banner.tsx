@@ -52,7 +52,7 @@ export function FolderBanner({ project }: FolderBannerProps) {
     <>
       <div
         role="status"
-        className={`flex h-10 shrink-0 items-center justify-between gap-4 border-b-[.5px] border-line-subtle px-4 text-small text-ink-primary md:px-6 ${
+        className={`flex h-10 shrink-0 animate-slide-down items-center justify-between gap-4 border-b-[.5px] border-line-subtle px-4 text-small text-ink-primary md:px-6 ${
           project.folderStatus === "not_writable" ? "bg-[rgba(183,121,31,.10)]" : "bg-danger-tint"
         }`}
       >
@@ -63,7 +63,7 @@ export function FolderBanner({ project }: FolderBannerProps) {
           <button
             type="button"
             onClick={() => setRebindOpen(true)}
-            className="rounded-m px-2 py-1 text-body-strong text-danger transition-colors duration-120 hover:bg-hover"
+            className="press rounded-m px-2 py-1 text-body-strong text-danger hover:bg-hover"
           >
             {actionLabel}
           </button>

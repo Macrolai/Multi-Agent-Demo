@@ -64,6 +64,9 @@ export async function POST(request: Request, { params }: Context) {
   const result = startRunForConversation(getDb(), id, content, {
     attachmentIds: body.attachment_ids,
     contextRefIds: body.context_ref_ids,
+    contextRefMessageIds: body.context_ref_message_ids,
+    replyToMessageId: body.reply_to_message_id,
+    contextPriority: body.context_priority,
   });
   if (!result.ok) return fail(result.code, result.message, result.status);
   return ok(

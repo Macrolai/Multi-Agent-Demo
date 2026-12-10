@@ -65,7 +65,8 @@ export function Modal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(12,12,12,.32)] p-4 backdrop-blur-[2px]"
+      data-modal-root
+      className="fixed inset-0 z-[60] flex animate-fade items-center justify-center bg-[rgba(12,12,12,.32)] p-4 backdrop-blur-[2px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -76,8 +77,10 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`w-full ${widthClassName} rounded-xl bg-surface-elevated p-6 shadow-pop outline-none animate-enter`}
+        data-modal-panel
+        className={`w-full ${widthClassName} animate-pop rounded-xl bg-surface-elevated p-6 shadow-float outline-none`}
       >
+        <div aria-hidden className="mx-auto mb-3 h-1 w-10 rounded-full bg-line-strong sm:hidden" />
         <h2 id={titleId} className="text-h2 text-ink-primary">
           {title}
         </h2>
@@ -109,17 +112,17 @@ export function ModalButton({
 }) {
   const styles =
     variant === "primary"
-      ? "bg-brand text-white hover:bg-brand-hover"
+      ? "bg-brand text-white shadow-brand hover:bg-brand-hover"
       : variant === "danger"
-        ? "bg-danger text-white hover:bg-[#b23a40]"
-        : "text-ink-secondary hover:bg-hover hover:text-ink-primary";
+        ? "bg-danger text-white shadow-card hover:bg-[#b23a40]"
+        : "text-ink-secondary shadow-rim hover:bg-hover hover:text-ink-primary";
   return (
     <button
       type={type}
       form={form}
       onClick={onClick}
       disabled={disabled}
-      className={`h-9 rounded-m px-3.5 text-body-strong transition-colors duration-120 disabled:cursor-not-allowed disabled:opacity-40 ${styles}`}
+      className={`press h-9 rounded-m px-3.5 text-body-strong disabled:cursor-not-allowed disabled:opacity-40 ${styles}`}
     >
       {children}
     </button>

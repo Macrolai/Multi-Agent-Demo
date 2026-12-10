@@ -12,12 +12,25 @@ export interface ConversationSummary {
   messageCount: number;
 }
 
+export interface ReplyTargetSummary {
+  id: string;
+  senderType: "user" | "agent" | "system";
+  senderKey: string | null;
+  contentMd: string;
+  createdAt: string;
+}
+
 export interface MessageSummary {
   id: string;
   conversationId: string;
   senderType: "user" | "agent" | "system";
   senderKey: string | null;
   contentMd: string;
+  /** Agent 执行时的思考摘要，按消息持久化，刷新后仍可展开查看。 */
+  thinkingMd: string | null;
+  /** 引用回复的目标消息；发送时持久化，用于追溯引用关系。 */
+  replyToMessageId?: string | null;
+  replyTo?: ReplyTargetSummary | null;
   runId: string | null;
   createdAt: string;
   attachments?: { id: string; name: string; size: number; kind: "text" | "image" }[];
@@ -55,11 +68,20 @@ function toConversation(row: ConversationRow): ConversationSummary {
 
 export function listConversations(
   db: DB,
-  options: { limit?: number; projectId?: string | null; excludeId?: string | null } = {},
+  options: {
+    limit?: number;
+    projectId?: string | null;
+    excludeId?: string | null;
+    /** 只返回没有归属项目的聊天，用于侧栏“聊天”菜单。 */
+    standalone?: boolean;
+  } = {},
 ): ConversationSummary[] {
-  const { limit = 20, projectId, excludeId } = options;
+  const { limit = 20, projectId, excludeId, standalone } = options;
   const where: string[] = [];
   const params: unknown[] = [];
+  if (standalone) {
+    where.push("c.project_id IS NULL");
+  }
   if (projectId !== undefined && projectId !== null) {
     where.push("c.project_id = ?");
     params.push(projectId);
@@ -160,6 +182,7 @@ export function addUserMessage(
   db: DB,
   conversationId: string,
   content: unknown,
+  options: { replyToMessageId?: string | null } = {},
 ): AddMessageResult {
   const conversation = getConversation(db, conversationId);
   if (!conversation) {
@@ -178,13 +201,49 @@ export function addUserMessage(
     };
   }
 
+  let replyTo: ReplyTargetSummary | null = null;
+  if (typeof options.replyToMessageId === "string" && options.replyToMessageId.trim()) {
+    const target = db
+      .prepare(
+        "SELECT id, conversation_id, sender_type, sender_key, content_md, created_at FROM message WHERE id = ?",
+      )
+      .get(options.replyToMessageId.trim()) as
+      | {
+          id: string;
+          conversation_id: string;
+          sender_type: "user" | "agent" | "system";
+          sender_key: string | null;
+          content_md: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!target) {
+      return { ok: false, code: "reply_target_not_found", message: "引用的消息不存在", status: 404 };
+    }
+    if (target.conversation_id !== conversationId) {
+      return {
+        ok: false,
+        code: "reply_target_cross_conversation",
+        message: "只能引用同一任务中的消息",
+        status: 400,
+      };
+    }
+    replyTo = {
+      id: target.id,
+      senderType: target.sender_type,
+      senderKey: target.sender_key,
+      contentMd: target.content_md,
+      createdAt: target.created_at,
+    };
+  }
+
   const now = nowIso();
   const id = `msg_${crypto.randomUUID()}`;
   const tx = db.transaction(() => {
     db.prepare(
-      `INSERT INTO message (id, conversation_id, sender_type, sender_key, content_md, run_id, created_at)
-       VALUES (?, ?, 'user', NULL, ?, NULL, ?)`,
-    ).run(id, conversationId, text, now);
+      `INSERT INTO message (id, conversation_id, sender_type, sender_key, content_md, reply_to_message_id, run_id, created_at)
+       VALUES (?, ?, 'user', NULL, ?, ?, NULL, ?)`,
+    ).run(id, conversationId, text, replyTo?.id ?? null, now);
     const nextTitle =
       conversation.title === "新任务" && conversation.messageCount === 0
         ? Array.from(text).slice(0, 20).join("")
@@ -205,6 +264,9 @@ export function addUserMessage(
       senderType: "user",
       senderKey: null,
       contentMd: text,
+      thinkingMd: null,
+      replyToMessageId: replyTo?.id ?? null,
+      replyTo,
       runId: null,
       createdAt: now,
     },
@@ -218,26 +280,56 @@ interface MessageRow {
   sender_type: "user" | "agent" | "system";
   sender_key: string | null;
   content_md: string;
+  thinking_md: string | null;
+  reply_to_message_id: string | null;
+  reply_sender_type?: "user" | "agent" | "system" | null;
+  reply_sender_key?: string | null;
+  reply_content_md?: string | null;
+  reply_created_at?: string | null;
   run_id: string | null;
   created_at: string;
 }
 
-export function listMessages(db: DB, conversationId: string, limit = 100): MessageSummary[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM message WHERE conversation_id = ?
-       ORDER BY created_at ASC, rowid ASC LIMIT ?`,
-    )
-    .all(conversationId, Math.min(Math.max(limit, 1), 500)) as MessageRow[];
-  return rows.map((row) => ({
+function toMessage(row: MessageRow): MessageSummary {
+  const replyTo =
+    row.reply_to_message_id && row.reply_sender_type
+      ? {
+          id: row.reply_to_message_id,
+          senderType: row.reply_sender_type,
+          senderKey: row.reply_sender_key ?? null,
+          contentMd: row.reply_content_md ?? "",
+          createdAt: row.reply_created_at ?? "",
+        }
+      : null;
+  return {
     id: row.id,
     conversationId: row.conversation_id,
     senderType: row.sender_type,
     senderKey: row.sender_key,
     contentMd: row.content_md,
+    thinkingMd: row.thinking_md ?? null,
+    replyToMessageId: row.reply_to_message_id ?? null,
+    replyTo,
     runId: row.run_id,
     createdAt: row.created_at,
-  }));
+  };
+}
+
+const MESSAGE_SELECT = `
+  SELECT m.*, r.sender_type AS reply_sender_type, r.sender_key AS reply_sender_key,
+         r.content_md AS reply_content_md, r.created_at AS reply_created_at
+  FROM message m
+  LEFT JOIN message r ON r.id = m.reply_to_message_id
+`;
+
+export function listMessages(db: DB, conversationId: string, limit = 100): MessageSummary[] {
+  const rows = db
+    .prepare(
+      `${MESSAGE_SELECT} WHERE m.conversation_id = ?
+       ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`,
+    )
+    .all(conversationId, Math.min(Math.max(limit, 1), 500)) as MessageRow[];
+  return rows.map(toMessage);
 }
 
 export interface MessagePage {
@@ -264,9 +356,9 @@ export function listRecentMessages(
 
   const rows = db
     .prepare(
-      `SELECT rowid AS rid, * FROM message
-       WHERE conversation_id = ? AND (? IS NULL OR rowid < ?)
-       ORDER BY rowid DESC LIMIT ?`,
+      `${MESSAGE_SELECT.replace("SELECT m.*", "SELECT m.rowid AS rid, m.*")}
+       WHERE m.conversation_id = ? AND (? IS NULL OR m.rowid < ?)
+       ORDER BY m.rowid DESC LIMIT ?`,
     )
     .all(conversationId, cursor, cursor, limit + 1) as (MessageRow & { rid: number })[];
 
@@ -284,15 +376,7 @@ export function listRecentMessages(
   }
 
   return {
-    items: page.map((row) => ({
-      id: row.id,
-      conversationId: row.conversation_id,
-      senderType: row.sender_type,
-      senderKey: row.sender_key,
-      contentMd: row.content_md,
-      runId: row.run_id,
-      createdAt: row.created_at,
-    })),
+    items: page.map(toMessage),
     hasMore,
     totalBefore,
   };

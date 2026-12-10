@@ -20,6 +20,31 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA_SQL);
   ensureColumn(db, "schedule", "at_time", "TEXT");
+  ensureColumn(db, "message", "thinking_md", "TEXT");
+  ensureColumn(db, "message", "reply_to_message_id", "TEXT");
+  ensureColumn(db, "run", "trigger_message_id", "TEXT");
+  ensureColumn(db, "run", "plan_source", "TEXT");
+  ensureColumn(db, "run_context", "source", "TEXT");
+  ensureColumn(db, "run", "plan_error", "TEXT");
+  ensureColumn(db, "task", "goal_md", "TEXT");
+  ensureColumn(db, "task", "rationale", "TEXT");
+  ensureColumn(db, "task", "instructions_md", "TEXT");
+  ensureColumn(db, "task", "acceptance_md", "TEXT");
+  ensureColumn(db, "task", "depends_on", "TEXT");
+  // 阶段 1（可恢复串行执行）：Attempt、租约、checkpoint 与事件关联字段。
+  ensureColumn(db, "task", "purpose", "TEXT");
+  ensureColumn(db, "task", "version", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "task", "max_attempts", "INTEGER NOT NULL DEFAULT 3");
+  ensureColumn(db, "task", "error_class", "TEXT");
+  ensureColumn(db, "task", "error_message", "TEXT");
+  ensureColumn(db, "run_event", "attempt_id", "TEXT");
+  ensureColumn(db, "run_event", "correlation_id", "TEXT");
+  // 阶段 2（DAG 并发与多 Worker）：Run 级编排租约，保证同一 Run 只有一个编排者。
+  ensureColumn(db, "run", "orchestrator_id", "TEXT");
+  ensureColumn(db, "run", "orchestrator_lease_until", "TEXT");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_run_event_attempt ON run_event(attempt_id)",
+  );
   seedAgentProfiles(db);
   return db;
 }

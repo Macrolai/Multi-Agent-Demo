@@ -8,6 +8,7 @@ import type { ConversationSummary } from "@/lib/conversations";
 interface ContextPickerProps {
   open: boolean;
   currentConversationId?: string | null;
+  projectId?: string | null;
   selected: { id: string; title: string }[];
   onClose: () => void;
   onConfirm: (selected: { id: string; title: string }[]) => void;
@@ -16,6 +17,7 @@ interface ContextPickerProps {
 export function ContextPicker({
   open,
   currentConversationId,
+  projectId = null,
   selected,
   onClose,
   onConfirm,
@@ -30,8 +32,10 @@ export function ContextPicker({
     setChecked(new Set(selected.map((item) => item.id)));
     setLoading(true);
     setError(null);
-    const query = currentConversationId ? `&exclude_id=${encodeURIComponent(currentConversationId)}` : "";
-    fetch(`/api/conversations?limit=20${query}`)
+    const params = new URLSearchParams({ limit: "20" });
+    if (currentConversationId) params.set("exclude_id", currentConversationId);
+    if (projectId) params.set("project_id", projectId);
+    fetch(`/api/conversations?${params.toString()}`)
       .then(async (response) => {
         const payload = await response.json();
         if (!response.ok) throw new Error(payload?.error?.message ?? "加载失败");
@@ -39,7 +43,7 @@ export function ContextPicker({
       })
       .catch(() => setError("加载任务失败，请重试"))
       .finally(() => setLoading(false));
-  }, [open, currentConversationId, selected]);
+  }, [open, currentConversationId, projectId, selected]);
 
   function toggle(conversation: ConversationSummary) {
     setChecked((previous) => {
@@ -88,9 +92,9 @@ export function ContextPicker({
             return (
               <li key={conversation.id}>
                 <label
-                  className={`flex cursor-pointer items-start gap-2 rounded-m px-2 py-2 transition-colors duration-120 hover:bg-hover ${
-                    disabled ? "cursor-not-allowed opacity-50" : ""
-                  }`}
+                  className={`flex cursor-pointer items-start gap-2 rounded-m px-2 py-2 transition-colors duration-140 hover:bg-hover ${
+                    isChecked ? "bg-brand-tint8 ring-1 ring-inset ring-brand-tint12" : ""
+                  } ${disabled ? "cursor-not-allowed opacity-50" : ""}`}
                 >
                   <input
                     type="checkbox"

@@ -47,7 +47,7 @@ export function FolderStatusBadge({
       disabled={busy}
       title="重新校验文件夹状态"
       aria-label="重新校验文件夹状态"
-      className="flex shrink-0 items-center gap-1 rounded-m px-1 py-0.5 text-caption text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+      className="press flex shrink-0 items-center gap-1 rounded-m px-1 py-0.5 text-caption text-ink-secondary hover:bg-hover hover:text-ink-primary disabled:opacity-60"
     >
       <StatusDot status={status} />
       {busy ? "校验中…" : folderStatusLabel(status)}

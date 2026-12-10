@@ -7,9 +7,8 @@ import { nowIso } from "@/lib/db";
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
 export const MAX_TOTAL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_MESSAGE_CONTEXT_REFS = 10;
 export const MAX_TEXT_CHARS = 50_000;
-export const MAX_INJECT_CHARS = 20_000;
-export const MAX_CONTEXT_CHARS = 6_000;
 
 const TEXT_EXTENSIONS = new Set(["md", "txt", "csv", "json", "log", "yaml", "yml", "html", "css", "ts", "tsx", "js", "jsx", "sql"]);
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -158,7 +157,11 @@ export function linkMessageInputs(
   db: DB,
   messageId: string,
   conversationId: string,
-  input: { attachmentIds?: unknown; contextRefIds?: unknown },
+  input: {
+    attachmentIds?: unknown;
+    contextRefIds?: unknown;
+    contextRefMessageIds?: unknown;
+  },
 ): { warnings: string[] } {
   const warnings: string[] = [];
   const attachmentIds = Array.isArray(input.attachmentIds)
@@ -189,9 +192,13 @@ export function linkMessageInputs(
     }
   }
 
-  const refIds = Array.isArray(input.contextRefIds)
-    ? input.contextRefIds.filter((value): value is string => typeof value === "string").slice(0, 3)
+  const rawRefIds = Array.isArray(input.contextRefIds)
+    ? input.contextRefIds.filter((value): value is string => typeof value === "string")
     : [];
+  const refIds = rawRefIds.slice(0, 3);
+  if (rawRefIds.length > 3) {
+    warnings.push("最多关联 3 个任务，已忽略其余引用");
+  }
   for (const refId of refIds) {
     if (refId === conversationId) {
       warnings.push("不能引用当前任务本身");
@@ -207,90 +214,37 @@ export function linkMessageInputs(
     ).run(messageId, refId);
   }
 
-  return { warnings };
-}
-
-export interface RunContext {
-  text: string;
-  warnings: string[];
-}
-
-/** Build the attachment + referenced-conversation context injected into a Run. */
-export function buildRunContext(db: DB, runId: string): RunContext {
-  const message = db
-    .prepare("SELECT id FROM message WHERE run_id = ? AND sender_type = 'user' ORDER BY rowid ASC LIMIT 1")
-    .get(runId) as { id: string } | undefined;
-  if (!message) return { text: "", warnings: [] };
-
-  const warnings: string[] = [];
-  const attachments = db
-    .prepare(
-      `SELECT a.* FROM attachment a
-       JOIN message_attachment ma ON ma.attachment_id = a.id
-       WHERE ma.message_id = ? ORDER BY a.created_at ASC`,
-    )
-    .all(message.id) as AttachmentRow[];
-
-  const sections: string[] = [];
-  let budget = MAX_INJECT_CHARS;
-  for (const attachment of attachments) {
-    if (attachment.kind === "image") {
-      const line = `- 图片附件：${attachment.name}（${attachment.mime}，${attachment.size} B）`;
-      if (line.length <= budget) {
-        sections.push(line);
-        budget -= line.length;
-      }
-      continue;
-    }
-    const text = attachment.content_text ?? "";
-    const excerpt = text.slice(0, Math.min(4000, Math.max(0, budget)));
-    const section = `### 附件：${attachment.name}\n${excerpt}${text.length > excerpt.length ? "\n（已截断）" : ""}`;
-    if (section.length > budget) {
-      warnings.push(`附件 ${attachment.name} 超出注入上限，已截断`);
-    }
-    sections.push(section.slice(0, Math.max(0, budget)));
-    budget -= Math.min(section.length, budget);
-    if (budget <= 0) {
-      warnings.push("附件内容合计超过 20k 字符，已截断");
-      break;
-    }
-  }
-
-  const refs = db
-    .prepare(
-      `SELECT mcr.ref_conversation_id AS id, c.title
-       FROM message_context_ref mcr
-       LEFT JOIN conversation c ON c.id = mcr.ref_conversation_id
-       WHERE mcr.message_id = ?`,
-    )
-    .all(message.id) as { id: string; title: string | null }[];
-
-  let refBudget = MAX_CONTEXT_CHARS;
-  for (const ref of refs) {
-    if (!ref.title) {
-      warnings.push("引用的任务已被删除，已忽略");
-      continue;
-    }
-    if (refBudget <= 0) break;
-    const messages = db
-      .prepare(
-        `SELECT sender_type, sender_key, content_md FROM message
-         WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 10`,
+  const rawMessageRefIds = Array.isArray(input.contextRefMessageIds)
+    ? input.contextRefMessageIds.filter(
+        (value): value is string => typeof value === "string",
       )
-      .all(ref.id) as { sender_type: string; sender_key: string | null; content_md: string }[];
-    const lines = messages
-      .reverse()
-      .map((item) => {
-        const who = item.sender_type === "user" ? "用户" : item.sender_key ?? "Agent";
-        return `${who}：${item.content_md.slice(0, 500)}`;
-      })
-      .join("\n");
-    const section = `### 关联任务：${ref.title}\n${lines}`.slice(0, refBudget);
-    sections.push(section);
-    refBudget -= section.length;
+    : [];
+  const messageRefIds = rawMessageRefIds.slice(0, MAX_MESSAGE_CONTEXT_REFS);
+  if (rawMessageRefIds.length > MAX_MESSAGE_CONTEXT_REFS) {
+    warnings.push(`最多关联 ${MAX_MESSAGE_CONTEXT_REFS} 条消息，已忽略其余引用`);
+  }
+  const seenMessages = new Set<string>();
+  for (const refMessageId of messageRefIds) {
+    if (refMessageId === messageId) {
+      warnings.push("不能引用当前消息本身");
+      continue;
+    }
+    if (seenMessages.has(refMessageId)) {
+      warnings.push("重复的消息引用已忽略");
+      continue;
+    }
+    seenMessages.add(refMessageId);
+    const exists = db.prepare("SELECT 1 FROM message WHERE id = ?").get(refMessageId);
+    if (!exists) {
+      warnings.push("引用的消息已被删除，已忽略");
+      continue;
+    }
+    db.prepare(
+      "INSERT OR IGNORE INTO message_context_ref_message (message_id, ref_message_id) VALUES (?, ?)",
+    ).run(messageId, refMessageId);
   }
 
-  return { text: sections.join("\n\n"), warnings };
+  return { warnings };
 }
 
 export function listMessageAttachments(
@@ -311,6 +265,38 @@ export function listMessageAttachments(
     const list = result.get(row.linked_message_id) ?? [];
     list.push(toAttachment(row));
     result.set(row.linked_message_id, list);
+  }
+  return result;
+}
+
+export function listMessageContextMessageRefs(
+  db: DB,
+  messageIds: string[],
+): Map<string, { id: string; title: string }[]> {
+  const result = new Map<string, { id: string; title: string }[]>();
+  if (messageIds.length === 0) return result;
+  const placeholders = messageIds.map(() => "?").join(",");
+  const rows = db
+    .prepare(
+      `SELECT mcr.message_id, m.id, m.content_md, c.title AS conversation_title
+       FROM message_context_ref_message mcr
+       JOIN message m ON m.id = mcr.ref_message_id
+       LEFT JOIN conversation c ON c.id = m.conversation_id
+       WHERE mcr.message_id IN (${placeholders})`,
+    )
+    .all(...messageIds) as {
+    message_id: string;
+    id: string;
+    content_md: string;
+    conversation_title: string | null;
+  }[];
+  for (const row of rows) {
+    const list = result.get(row.message_id) ?? [];
+    list.push({
+      id: row.id,
+      title: `消息 · ${row.conversation_title ?? "任务"}：${row.content_md.replace(/\s+/g, " ").trim().slice(0, 36)}`,
+    });
+    result.set(row.message_id, list);
   }
   return result;
 }
@@ -337,3 +323,6 @@ export function listMessageContextRefs(
   }
   return result;
 }
+
+export { buildRunContext, MAX_CONTEXT_CHARS, MAX_INJECT_CHARS } from "@/lib/context";
+export type { RunContext } from "@/lib/context";

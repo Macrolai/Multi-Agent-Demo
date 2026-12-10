@@ -5,6 +5,7 @@ import {
   buildRunContext,
   deleteAttachment,
   linkMessageInputs,
+  listMessageContextMessageRefs,
   saveAttachment,
 } from "@/lib/attachments";
 import { addUserMessage, createConversation } from "@/lib/conversations";
@@ -152,6 +153,21 @@ describe("run context", () => {
     expect(context.text).toContain("image/png");
   });
 
+  it("warns when more than three context conversations are requested", () => {
+    const { db, conversation } = dbWithConversation();
+    const others = Array.from({ length: 4 }, () => createConversation(db, {}));
+    for (const item of others) {
+      if (!item.ok) throw new Error("create failed");
+    }
+    const message = addUserMessage(db, conversation.id, "目标");
+    if (!message.ok) throw new Error("message failed");
+
+    const { warnings } = linkMessageInputs(db, message.message.id, conversation.id, {
+      contextRefIds: others.map((item) => (item.ok ? item.conversation.id : "")),
+    });
+    expect(warnings.some((warning) => warning.includes("最多关联 3 个任务"))).toBe(true);
+  });
+
   it("uses the run context when generating outputs", async () => {
     const { db, conversation, other } = dbWithConversation();
     const attachment = saveAttachment(db, {
@@ -180,5 +196,61 @@ describe("run context", () => {
     expect(fs.existsSync(path.join(process.env.ATOMS_UPLOADS_DIR!, path.basename(
       (db.prepare("SELECT storage_key FROM attachment WHERE id = ?").get(attachment.attachment.id) as { storage_key: string }).storage_key,
     )))).toBe(true);
+  });
+});
+
+describe("message-level context refs", () => {
+  it("links valid message refs, dedupes and warns for missing/self", () => {
+    const { db, conversation, other } = dbWithConversation();
+    const refMessage = addUserMessage(db, other.id, "可引用消息");
+    if (!refMessage.ok) throw new Error("ref failed");
+    const message = addUserMessage(db, conversation.id, "当前消息");
+    if (!message.ok) throw new Error("message failed");
+
+    const first = linkMessageInputs(db, message.message.id, conversation.id, {
+      contextRefMessageIds: [
+        refMessage.message.id,
+        refMessage.message.id,
+        "msg_missing",
+        message.message.id,
+      ],
+    });
+    expect(first.warnings.some((warning) => warning.includes("重复"))).toBe(true);
+    expect(first.warnings.some((warning) => warning.includes("已被删除"))).toBe(true);
+    expect(first.warnings.some((warning) => warning.includes("当前消息"))).toBe(true);
+
+    const rows = db
+      .prepare(
+        "SELECT ref_message_id FROM message_context_ref_message WHERE message_id = ?",
+      )
+      .all(message.message.id) as { ref_message_id: string }[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0].ref_message_id).toBe(refMessage.message.id);
+
+    const display = listMessageContextMessageRefs(db, [message.message.id]);
+    expect(display.get(message.message.id)?.[0].id).toBe(refMessage.message.id);
+    expect(display.get(message.message.id)?.[0].title).toContain("可引用消息");
+  });
+
+  it("warns when more than ten message refs are supplied", () => {
+    const { db, conversation, other } = dbWithConversation();
+    const ids: string[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      const ref = addUserMessage(db, other.id, `消息 ${index}`);
+      if (!ref.ok) throw new Error("ref failed");
+      ids.push(ref.message.id);
+    }
+    const message = addUserMessage(db, conversation.id, "当前消息");
+    if (!message.ok) throw new Error("message failed");
+    const { warnings } = linkMessageInputs(db, message.message.id, conversation.id, {
+      contextRefMessageIds: ids,
+    });
+    expect(warnings.some((warning) => warning.includes("最多关联 10 条消息"))).toBe(true);
+    const count = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM message_context_ref_message WHERE message_id = ?",
+      )
+      .get(message.message.id) as { count: number };
+    expect(count.count).toBe(10);
   });
 });

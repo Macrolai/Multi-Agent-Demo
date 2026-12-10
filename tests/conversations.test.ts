@@ -7,6 +7,7 @@ import {
   getConversation,
   listConversations,
   listMessages,
+  listRecentMessages,
 } from "@/lib/conversations";
 import { createDatabase } from "@/lib/db";
 import { createProject } from "@/lib/projects";
@@ -115,6 +116,18 @@ describe("conversations", () => {
     const others = listConversations(db, { excludeId: projectTask.conversation.id });
     expect(others.map((item) => item.id)).toEqual([normalTask.conversation.id]);
   });
+
+  it("lists only project-less conversations for the chat menu", () => {
+    const db = createDatabase(":memory:");
+    const project = setupProject(db);
+    const projectTask = createConversation(db, { project_id: project.id, title: "项目任务" });
+    const chat = createConversation(db, { title: "普通聊天" });
+    if (!projectTask.ok || !chat.ok) throw new Error("create failed");
+
+    const standalone = listConversations(db, { standalone: true });
+    expect(standalone.map((item) => item.id)).toEqual([chat.conversation.id]);
+    expect(standalone[0].projectId).toBeNull();
+  });
 });
 
 describe("folder availability guard", () => {
@@ -137,5 +150,52 @@ describe("folder availability guard", () => {
     expect(another.ok).toBe(false);
     if (another.ok) return;
     expect(another.code).toBe("folder_unavailable");
+  });
+});
+
+describe("message reply references", () => {
+  it("stores a reply reference and returns the quoted message", () => {
+    const db = createDatabase(":memory:");
+    const conversation = createConversation(db, {});
+    if (!conversation.ok) throw new Error("create failed");
+    const first = addUserMessage(db, conversation.conversation.id, "原始消息");
+    if (!first.ok) throw new Error("first failed");
+
+    const reply = addUserMessage(db, conversation.conversation.id, "回复内容", {
+      replyToMessageId: first.message.id,
+    });
+    expect(reply.ok).toBe(true);
+    if (!reply.ok) return;
+    expect(reply.message.replyToMessageId).toBe(first.message.id);
+    expect(reply.message.replyTo).toMatchObject({
+      id: first.message.id,
+      senderType: "user",
+      contentMd: "原始消息",
+    });
+
+    const page = listRecentMessages(db, conversation.conversation.id, { limit: 10 });
+    expect(page.items.at(-1)?.replyToMessageId).toBe(first.message.id);
+    expect(page.items.at(-1)?.replyTo?.contentMd).toBe("原始消息");
+  });
+
+  it("rejects missing and cross-conversation reply targets", () => {
+    const db = createDatabase(":memory:");
+    const a = createConversation(db, {});
+    const b = createConversation(db, {});
+    if (!a.ok || !b.ok) throw new Error("create failed");
+    const first = addUserMessage(db, a.conversation.id, "A 的消息");
+    if (!first.ok) throw new Error("first failed");
+
+    expect(
+      addUserMessage(db, a.conversation.id, "引用不存在", {
+        replyToMessageId: "msg_missing",
+      }),
+    ).toMatchObject({ ok: false, code: "reply_target_not_found" });
+
+    expect(
+      addUserMessage(db, b.conversation.id, "跨会话引用", {
+        replyToMessageId: first.message.id,
+      }),
+    ).toMatchObject({ ok: false, code: "reply_target_cross_conversation" });
   });
 });

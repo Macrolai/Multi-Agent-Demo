@@ -5,8 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 import { AppShell, MobileMenuButton } from "@/components/app-shell";
 import type { SidebarProject } from "@/components/sidebar";
 
+const nav = vi.hoisted(() => ({ pathname: "/" }));
+
 vi.mock("next/navigation", () => ({
-  usePathname: () => "/",
+  usePathname: () => nav.pathname,
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 
@@ -44,5 +46,21 @@ describe("app shell mobile navigation", () => {
 
     await user.click(screen.getByRole("button", { name: "关闭导航遮罩" }));
     expect(aside).toHaveAttribute("data-mobile-open", "false");
+  });
+
+  it("renders the login page without the workspace sidebar", () => {
+    nav.pathname = "/login";
+    try {
+      render(
+        <AppShell projects={[PROJECT]}>
+          <div>登录内容</div>
+        </AppShell>,
+      );
+
+      expect(screen.getByText("登录内容")).toBeInTheDocument();
+      expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    } finally {
+      nav.pathname = "/";
+    }
   });
 });

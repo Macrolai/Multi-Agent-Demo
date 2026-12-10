@@ -14,7 +14,7 @@ export function ArtifactButton({
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="h-7 shrink-0 rounded-m bg-surface-elevated px-2.5 text-caption font-medium text-ink-primary shadow-rim transition-colors duration-120 hover:bg-hover"
+        className="press h-7 shrink-0 rounded-m bg-surface-elevated px-2.5 text-caption font-medium text-ink-primary shadow-rim hover:bg-hover"
       >
         产出
       </button>

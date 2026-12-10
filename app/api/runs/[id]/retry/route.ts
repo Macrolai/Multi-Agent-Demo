@@ -14,12 +14,19 @@ export async function POST(
   const original = getRun(db, id);
   if (!original) return fail("run_not_found", "执行不存在", 404);
 
+  const legacyTrigger = db
+    .prepare(
+      "SELECT id FROM message WHERE run_id = ? AND sender_type = 'user' ORDER BY rowid ASC LIMIT 1",
+    )
+    .get(id) as { id: string } | undefined;
+  const triggerMessageId = original.triggerMessageId ?? legacyTrigger?.id ?? null;
   const run = createRun(db, original.conversationId, original.userInput, {
     triggerType: "user",
     mode: original.mode,
+    triggerMessageId,
   });
   if (process.env.ATOMS_EXECUTOR_DISABLED !== "1") {
-    void executeRun(db, run.id).catch(() => {
+    void executeRun(db, run.id, { reuseContextFromRunId: id }).catch(() => {
       db.prepare("UPDATE run SET status = 'failed', finished_at = ? WHERE id = ?").run(
         new Date().toISOString(),
         run.id,

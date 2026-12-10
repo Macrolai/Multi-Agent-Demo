@@ -5,15 +5,18 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   CalendarIcon,
+  ChatIcon,
   ChevronRightIcon,
   DotsIcon,
   FolderIcon,
   HomeIcon,
   PanelIcon,
   PlusIcon,
+  SettingsIcon,
   SparkIcon,
 } from "@/components/icons";
 import { IconButton } from "@/components/icon-button";
+import { FloatingLayer } from "@/components/floating-layer";
 import { NewProjectDialog } from "@/components/new-project-dialog";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ProjectEditDialog } from "@/components/project-edit-dialog";
@@ -35,22 +38,34 @@ export interface SidebarProject extends ProjectSummary {
   tasks: SidebarTask[];
 }
 
+/** 没有归属项目的聊天记录，统一挂在侧栏“聊天”菜单下。 */
+export interface SidebarChat {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
 export function Sidebar({
   projects,
+  chats = [],
   mobileOpen = false,
   onMobileClose = () => {},
 }: {
   projects: SidebarProject[];
+  chats?: SidebarChat[];
   mobileOpen?: boolean;
   onMobileClose?: () => void;
 }) {
   const pathname = usePathname();
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
+  const [projectsCollapsed, setProjectsCollapsed] = useState(false);
+  const [chatsCollapsed, setChatsCollapsed] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [creatingTaskFor, setCreatingTaskFor] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
   const [editTarget, setEditTarget] = useState<SidebarProject | null>(null);
   const [rebindTarget, setRebindTarget] = useState<SidebarProject | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SidebarProject | null>(null);
@@ -104,29 +119,15 @@ export function Sidebar({
   useEffect(() => {
     if (!menuFor) return;
     const timer = window.setTimeout(() => {
-      document
-        .querySelector<HTMLElement>('[data-project-menu="open"] [role="menuitem"]')
-        ?.focus();
+      document.querySelector<HTMLElement>('[role="menu"] [role="menuitem"]')?.focus();
     }, 30);
     return () => window.clearTimeout(timer);
   }, [menuFor]);
 
-  useEffect(() => {
-    if (!menuFor) return;
-    function onPointerDown(event: MouseEvent) {
-      const target = event.target as HTMLElement | null;
-      if (!target?.closest("[data-project-menu]")) setMenuFor(null);
-    }
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setMenuFor(null);
-    }
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuFor]);
+  function closeMenu() {
+    setMenuFor(null);
+    setMenuAnchor(null);
+  }
 
   function toggleProject(projectId: string) {
     setExpanded((previous) => {
@@ -137,27 +138,32 @@ export function Sidebar({
     });
   }
 
-  async function createTask(project: SidebarProject) {
-    if (project.folderStatus !== "ok" || creatingTaskFor) return;
-    setCreatingTaskFor(project.id);
-    try {
-      const reusable = project.tasks.find((task) => task.messageCount === 0);
-      let conversationId = reusable?.id;
-      if (!conversationId) {
-        const response = await fetch("/api/conversations", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ project_id: project.id }),
-        });
-        const payload = await response.json();
-        if (!response.ok) return;
-        conversationId = payload.data.id as string;
-      }
-      router.push(`/tasks/${conversationId}`);
-      router.refresh();
-    } finally {
-      setCreatingTaskFor(null);
+  // The icon rail only shows project icons, so projects start folded again
+  // after the sidebar collapses instead of keeping an expanded task list.
+  function collapseSidebar() {
+    setExpanded(new Set());
+    setCollapsed(true);
+  }
+
+  // The collapsed rail exposes a single project entry that restores the list.
+  function openProjectsFromRail() {
+    setProjectsCollapsed(false);
+    setCollapsed(false);
+  }
+
+  // Same single-entry pattern for project-less conversations.
+  function openChatsFromRail() {
+    setChatsCollapsed(false);
+    setCollapsed(false);
+  }
+
+  function startDraftTask(project: SidebarProject) {
+    if (project.folderStatus !== "ok") return;
+    if (pathname !== `/projects/${project.id}`) {
+      router.push(`/projects/${project.id}`);
+      return;
     }
+    window.dispatchEvent(new CustomEvent("atoms:focus-composer"));
   }
 
   function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
@@ -180,7 +186,7 @@ export function Sidebar({
   }
 
   async function openInFileManager(project: SidebarProject) {
-    setMenuFor(null);
+    closeMenu();
     try {
       const response = await fetch("/api/runtime/folders/open", {
         method: "POST",
@@ -190,6 +196,15 @@ export function Sidebar({
       if (!response.ok) showToast("无法打开文件夹，请确认路径仍然存在");
     } catch {
       showToast("无法打开文件夹");
+    }
+  }
+
+  async function logout() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      router.replace("/login");
+      router.refresh();
     }
   }
 
@@ -209,10 +224,16 @@ export function Sidebar({
     }
   }
 
+  const menuProject = menuFor
+    ? (projects.find((project) => project.id === menuFor) ?? null)
+    : null;
+  const projectsActive = pathname.startsWith("/projects/");
+  const chatsActive = chats.some((chat) => pathname === `/tasks/${chat.id}`);
+
   return (
     <aside
-      className={`flex h-dvh shrink-0 flex-col border-r-[.5px] border-line-subtle bg-surface-secondary transition-[width] duration-180 ease-sidebar ${
-        collapsed ? "md:w-16" : "md:w-60"
+      className={`relative flex h-dvh shrink-0 flex-col border-r-[.5px] border-line-subtle bg-surface-secondary transition-[width] duration-180 ease-sidebar md:z-20 ${
+        collapsed ? "md:w-16 md:gap-y-2" : "md:w-60"
       } ${
         mobileOpen
           ? "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:flex max-md:w-60"
@@ -221,29 +242,54 @@ export function Sidebar({
       data-collapsed={collapsed ? "true" : "false"}
       data-mobile-open={mobileOpen ? "true" : "false"}
     >
-      <div className="flex h-14 items-center justify-between px-3">
-        <Link href="/" className="flex min-w-0 items-center gap-2 rounded-m">
-          <span className="grid h-5 w-5 shrink-0 place-items-center rounded-xs bg-brand text-white">
-            <SparkIcon size={12} />
-          </span>
-          {!collapsed ? (
-            <span className="nav-label hidden truncate text-h3 font-semibold text-ink-primary md:inline">
-              Atoms
-            </span>
-          ) : null}
-        </Link>
-        <span className="hidden md:inline-flex">
+      <div
+        className={`relative flex items-center px-3 ${
+          collapsed ? "h-9 justify-center" : "h-14 justify-between"
+        }`}
+      >
+        {collapsed ? (
           <IconButton
-            label={collapsed ? "展开侧栏" : "收起侧栏"}
+            label="展开侧栏"
             size="sm"
-            onClick={() => setCollapsed((value) => !value)}
+            tooltipPlacement="right"
+            onClick={() => setCollapsed(false)}
           >
-            <PanelIcon size={14} />
+            <span className="logo-expand-logo absolute inset-0 grid place-items-center rounded-xs bg-gradient-to-br from-[#5b7bff] to-brand text-white shadow-brand transition-opacity duration-140 group-hover/icon:opacity-0 group-focus-visible/icon:opacity-0">
+              <SparkIcon size={12} />
+            </span>
+            <PanelIcon
+              size={14}
+              className="logo-expand-icon relative opacity-0 transition-opacity duration-140 group-hover/icon:opacity-100 group-focus-visible/icon:opacity-100"
+            />
           </IconButton>
-        </span>
+        ) : (
+          <>
+            <Link href="/" className="group/logo flex min-w-0 items-center gap-2 rounded-m">
+              <span className="grid h-5 w-5 shrink-0 place-items-center rounded-xs bg-gradient-to-br from-[#5b7bff] to-brand text-white shadow-brand transition-transform duration-200 ease-out-quint group-hover/logo:scale-105">
+                <SparkIcon size={12} />
+              </span>
+              <span className="nav-label hidden truncate text-h3 font-semibold tracking-[-0.01em] text-ink-primary md:inline">
+                Atoms
+              </span>
+            </Link>
+            <span className="hidden md:inline-flex">
+              <IconButton
+                label="收起侧栏"
+                size="sm"
+                tooltipAlign="end"
+                onClick={collapseSidebar}
+              >
+                <PanelIcon size={14} />
+              </IconButton>
+            </span>
+          </>
+        )}
       </div>
 
-      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3 pb-3">
+      <nav
+        aria-label="主导航"
+        className={`flex-1 overflow-y-auto px-3 pb-3 ${collapsed ? "flex flex-col gap-2" : ""}`}
+      >
         <NavLink
           href="/"
           label="首页"
@@ -252,52 +298,97 @@ export function Sidebar({
           collapsed={collapsed}
         />
 
-        <section className="mt-4" aria-labelledby="sidebar-projects-heading">
-          <div className="flex h-7 items-center justify-between pl-2.5">
-            {!collapsed ? (
-              <h2
-                id="sidebar-projects-heading"
-                className="nav-label-block hidden text-micro uppercase tracking-[0.04em] text-ink-tertiary md:block"
+        <section
+          className={collapsed ? (projects.length === 0 ? "hidden" : "") : "mt-4"}
+          aria-labelledby="sidebar-projects-heading"
+        >
+          <h2 id="sidebar-projects-heading" className="sr-only">
+            项目
+          </h2>
+          {collapsed && projects.length > 0 ? (
+            <button
+              type="button"
+              aria-label="项目"
+              title="项目"
+              onClick={openProjectsFromRail}
+              className={`group/nav relative flex h-9 w-full items-center justify-center rounded-m transition-colors duration-140 focus-visible:shadow-focus focus-visible:outline-none ${
+                projectsActive
+                  ? "bg-brand-tint8 text-ink-primary shadow-selected"
+                  : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+              }`}
+            >
+              {projectsActive ? (
+                <span className="absolute inset-y-2 left-0 w-0.5 animate-fade rounded-full bg-brand" />
+              ) : null}
+              <span
+                className={`grid h-4 w-4 place-items-center transition-transform duration-200 ease-out-quint group-hover/nav:scale-105 ${
+                  projectsActive ? "text-brand" : ""
+                }`}
               >
-                项目
-              </h2>
-            ) : null}
-            {!collapsed ? (
+                <FolderIcon size={16} />
+              </span>
+            </button>
+          ) : null}
+          {!collapsed ? (
+            <div className="flex h-9 items-center justify-between gap-1">
+              <button
+                type="button"
+                aria-expanded={!projectsCollapsed}
+                aria-controls="sidebar-projects-list"
+                aria-label={projectsCollapsed ? "展开项目" : "收起项目"}
+                title={projectsCollapsed ? "展开项目" : "收起项目"}
+                onClick={() => setProjectsCollapsed((value) => !value)}
+                className="group/section flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-m px-2.5 text-small font-medium text-ink-secondary transition-colors duration-140 hover:bg-hover hover:text-ink-primary focus-visible:shadow-focus focus-visible:outline-none"
+              >
+                <span className="grid h-4 w-4 shrink-0 place-items-center">
+                  <FolderIcon size={16} />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-left">项目</span>
+                <ChevronRightIcon
+                  size={12}
+                  className={`shrink-0 text-ink-tertiary transition-transform duration-200 ease-out-quint ${
+                    projectsCollapsed ? "" : "rotate-90"
+                  }`}
+                />
+              </button>
               <span className="md-only-action hidden md:inline-flex">
                 <IconButton
                   label="新建项目"
                   size="sm"
+                  tooltipAlign="end"
                   onClick={() => setDialogOpen(true)}
                 >
                   <PlusIcon size={14} />
                 </IconButton>
               </span>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
 
           {projects.length === 0 ? (
-            !collapsed ? (
+            !collapsed && !projectsCollapsed ? (
               <p className="nav-label-block hidden px-2.5 py-1 text-caption text-ink-tertiary md:block">
                 还没有项目
               </p>
             ) : null
-          ) : (
-            <ul className="space-y-0.5" aria-label="项目列表">
+          ) : !projectsCollapsed && !collapsed ? (
+            <ul
+              id="sidebar-projects-list"
+              className="animate-enter space-y-0.5"
+              aria-label="项目列表"
+            >
               {projects.map((project) => {
                 const isExpanded = expanded.has(project.id);
-                const active =
-                  pathname === `/projects/${project.id}` || taskProjectId === project.id;
+                const active = pathname === `/projects/${project.id}`;
                 const folderOk = project.folderStatus === "ok";
                 return (
                   <li key={project.id}>
                     <div
-                      className={`group/row relative flex h-8 items-center rounded-m pr-1 text-small transition-colors duration-120 hover:bg-hover ${
-                        active ? "bg-brand-tint8" : ""
-                      }`}
-                      data-project-menu={menuFor === project.id ? "open" : undefined}
+                      className={`group/row relative flex h-8 items-center rounded-m text-small transition-colors duration-140 hover:bg-hover ${
+                        collapsed ? "justify-center" : "pr-1"
+                      } ${active ? "bg-brand-tint8" : ""}`}
                     >
                       {active ? (
-                        <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-brand" />
+                        <span className="absolute inset-y-1.5 left-0 w-0.5 animate-fade rounded-full bg-brand" />
                       ) : null}
 
                       {!collapsed ? (
@@ -306,18 +397,21 @@ export function Sidebar({
                           aria-label={isExpanded ? `收起「${project.name}」任务` : `展开「${project.name}」任务`}
                           aria-expanded={isExpanded}
                           onClick={() => toggleProject(project.id)}
-                          className="row-chevron ml-0.5 hidden h-5 w-5 shrink-0 items-center justify-center rounded-xs text-ink-tertiary transition-transform duration-160 hover:text-ink-primary md:inline-flex"
+                          className="row-chevron ml-0.5 hidden h-5 w-5 shrink-0 items-center justify-center rounded-xs text-ink-tertiary transition-colors duration-120 hover:text-ink-primary md:inline-flex"
                         >
                           <ChevronRightIcon
                             size={12}
-                            className={isExpanded ? "rotate-90" : ""}
+                            className={`transition-transform duration-200 ease-out-quint ${isExpanded ? "rotate-90" : ""}`}
                           />
                         </button>
                       ) : null}
 
                       <Link
                         href={`/projects/${project.id}`}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 py-1 pl-1"
+                        aria-label={project.name}
+                        className={`flex min-w-0 flex-1 items-center gap-1.5 py-1 ${
+                          collapsed ? "justify-center" : "pl-1"
+                        }`}
                         title={project.name}
                       >
                         <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
@@ -337,7 +431,7 @@ export function Sidebar({
                       </Link>
 
                       {!collapsed ? (
-                        <span className="row-actions hidden items-center gap-0.5 opacity-0 transition-opacity duration-120 group-hover/row:opacity-100 group-focus-within/row:opacity-100 md:flex">
+                        <span className="row-actions hidden items-center gap-0.5 opacity-0 transition-all duration-140 group-hover/row:translate-x-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 md:flex md:translate-x-1">
                           <IconButton
                             label={
                               folderOk
@@ -345,66 +439,33 @@ export function Sidebar({
                                 : "请先恢复项目文件夹"
                             }
                             size="sm"
-                            disabled={!folderOk || creatingTaskFor !== null}
-                            onClick={() => void createTask(project)}
+                            tooltipAlign="end"
+                            disabled={!folderOk}
+                            onClick={() => startDraftTask(project)}
                           >
                             <PlusIcon size={14} />
                           </IconButton>
                           <IconButton
                             label={`项目操作「${project.name}」`}
                             size="sm"
-                            onClick={() =>
-                              setMenuFor((current) =>
-                                current === project.id ? null : project.id,
-                              )
-                            }
+                            tooltipAlign="end"
+                            onClick={(event) => {
+                              if (menuFor === project.id) {
+                                closeMenu();
+                              } else {
+                                setMenuFor(project.id);
+                                setMenuAnchor(event.currentTarget);
+                              }
+                            }}
                           >
                             <DotsIcon size={14} />
                           </IconButton>
                         </span>
                       ) : null}
-
-                      {menuFor === project.id && !collapsed ? (
-                        <div
-                          role="menu"
-                          aria-label={`项目操作「${project.name}」`}
-                          onKeyDown={handleMenuKeyDown}
-                          className="absolute right-1 top-7 z-50 w-56 rounded-l bg-surface-elevated p-1 shadow-pop animate-enter"
-                        >
-                          <MenuItem
-                            onClick={() => {
-                              setMenuFor(null);
-                              setEditTarget(project);
-                            }}
-                          >
-                            编辑项目
-                          </MenuItem>
-                          <MenuItem
-                            onClick={() => {
-                              setMenuFor(null);
-                              setRebindTarget(project);
-                            }}
-                          >
-                            重新绑定文件夹
-                          </MenuItem>
-                          <MenuItem onClick={() => void openInFileManager(project)}>
-                            在文件管理器中打开
-                          </MenuItem>
-                          <MenuItem
-                            danger
-                            onClick={() => {
-                              setMenuFor(null);
-                              setDeleteTarget(project);
-                            }}
-                          >
-                            删除项目
-                          </MenuItem>
-                        </div>
-                      ) : null}
                     </div>
 
                     {isExpanded && !collapsed ? (
-                      <ul className="ml-5 border-l-[.5px] border-line-subtle pl-1 md:block">
+                      <ul className="ml-5 animate-enter border-l-[.5px] border-line-subtle pl-1 md:block">
                         {project.tasks.length === 0 ? (
                           <li className="nav-label-block hidden px-2 py-1 text-caption text-ink-tertiary md:block">
                             还没有任务
@@ -447,10 +508,104 @@ export function Sidebar({
                 );
               })}
             </ul>
-          )}
+          ) : null}
         </section>
 
-        <div className="mt-4">
+        <section
+          className={collapsed ? (chats.length === 0 ? "hidden" : "") : "mt-4"}
+          aria-labelledby="sidebar-chats-heading"
+        >
+          <h2 id="sidebar-chats-heading" className="sr-only">
+            聊天
+          </h2>
+          {collapsed && chats.length > 0 ? (
+            <button
+              type="button"
+              aria-label="聊天"
+              title="聊天"
+              onClick={openChatsFromRail}
+              className={`group/nav relative flex h-9 w-full items-center justify-center rounded-m transition-colors duration-140 focus-visible:shadow-focus focus-visible:outline-none ${
+                chatsActive
+                  ? "bg-brand-tint8 text-ink-primary shadow-selected"
+                  : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
+              }`}
+            >
+              {chatsActive ? (
+                <span className="absolute inset-y-2 left-0 w-0.5 animate-fade rounded-full bg-brand" />
+              ) : null}
+              <span
+                className={`grid h-4 w-4 place-items-center transition-transform duration-200 ease-out-quint group-hover/nav:scale-105 ${
+                  chatsActive ? "text-brand" : ""
+                }`}
+              >
+                <ChatIcon size={16} />
+              </span>
+            </button>
+          ) : null}
+          {!collapsed ? (
+            <>
+              <div className="flex h-9 items-center justify-between gap-1">
+                <button
+                  type="button"
+                  aria-expanded={!chatsCollapsed}
+                  aria-controls="sidebar-chats-list"
+                  aria-label={chatsCollapsed ? "展开聊天" : "收起聊天"}
+                  title={chatsCollapsed ? "展开聊天" : "收起聊天"}
+                  onClick={() => setChatsCollapsed((value) => !value)}
+                  className="group/section flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-m px-2.5 text-small font-medium text-ink-secondary transition-colors duration-140 hover:bg-hover hover:text-ink-primary focus-visible:shadow-focus focus-visible:outline-none"
+                >
+                  <span className="grid h-4 w-4 shrink-0 place-items-center">
+                    <ChatIcon size={16} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-left">聊天</span>
+                  <ChevronRightIcon
+                    size={12}
+                    className={`shrink-0 text-ink-tertiary transition-transform duration-200 ease-out-quint ${
+                      chatsCollapsed ? "" : "rotate-90"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {chats.length === 0 ? (
+                !chatsCollapsed ? (
+                  <p className="nav-label-block hidden px-2.5 py-1 text-caption text-ink-tertiary md:block">
+                    还没有聊天
+                  </p>
+                ) : null
+              ) : !chatsCollapsed ? (
+                <ul
+                  id="sidebar-chats-list"
+                  className="animate-enter space-y-0.5"
+                  aria-label="聊天列表"
+                >
+                  {chats.map((chat) => {
+                    const chatActive = pathname === `/tasks/${chat.id}`;
+                    return (
+                      <li key={chat.id}>
+                        <Link
+                          href={`/tasks/${chat.id}`}
+                          aria-current={chatActive ? "page" : undefined}
+                          title={chat.title}
+                          className={`relative flex h-7 items-center rounded-m px-2 text-small text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary ${
+                            chatActive ? "bg-brand-tint8 text-ink-primary" : ""
+                          }`}
+                        >
+                          {chatActive ? (
+                            <span className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand" />
+                          ) : null}
+                          <span className="truncate">{chat.title}</span>
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+            </>
+          ) : null}
+        </section>
+
+        <div className={collapsed ? "" : "mt-4"}>
           <NavLink
             href="/schedules"
             label="定时任务"
@@ -459,7 +614,72 @@ export function Sidebar({
             collapsed={collapsed}
           />
         </div>
+
+        <div className={collapsed ? "" : "mt-1"}>
+          <NavLink
+            href="/settings"
+            label="设置"
+            icon={<SettingsIcon />}
+            active={pathname === "/settings"}
+            collapsed={collapsed}
+          />
+        </div>
       </nav>
+
+      {!collapsed ? (
+        <div className="border-t-[.5px] border-line-subtle p-2">
+          <button
+            type="button"
+            onClick={() => void logout()}
+            className="flex h-8 w-full items-center rounded-m px-2.5 text-small text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+          >
+            退出登录
+          </button>
+        </div>
+      ) : null}
+
+      <FloatingLayer
+        open={menuProject !== null && menuAnchor !== null}
+        anchor={menuAnchor}
+        onClose={closeMenu}
+        align="end"
+        role="menu"
+        ariaLabel={menuProject ? `项目操作「${menuProject.name}」` : "项目操作"}
+        panelClassName="w-56 rounded-l bg-surface-elevated p-1 shadow-float ring-1 ring-line-subtle animate-pop"
+      >
+        {menuProject ? (
+          <div onKeyDown={handleMenuKeyDown}>
+            <MenuItem
+              onClick={() => {
+                closeMenu();
+                setEditTarget(menuProject);
+              }}
+            >
+              编辑项目
+            </MenuItem>
+            <MenuItem
+              onClick={() => {
+                closeMenu();
+                setRebindTarget(menuProject);
+              }}
+            >
+              重新绑定文件夹
+            </MenuItem>
+            <MenuItem onClick={() => void openInFileManager(menuProject)}>
+              在文件管理器中打开
+            </MenuItem>
+            <MenuItem
+              danger
+              onClick={() => {
+                closeMenu();
+                setDeleteTarget(menuProject);
+              }}
+            >
+              删除项目
+            </MenuItem>
+          </div>
+        ) : null}
+      </FloatingLayer>
 
       <NewProjectDialog
         open={dialogOpen}
@@ -558,13 +778,22 @@ function NavLink({
       href={href}
       aria-current={active ? "page" : undefined}
       title={label}
-      className={`flex h-9 items-center gap-2.5 rounded-m px-2.5 text-small font-medium transition-colors duration-120 ${
+      className={`group/nav relative flex h-9 items-center gap-2.5 rounded-m text-small font-medium transition-colors duration-140 ${
+        collapsed ? "justify-center px-0" : "px-2.5"
+      } ${
         active
           ? "bg-brand-tint8 text-ink-primary shadow-selected"
           : "text-ink-secondary hover:bg-hover hover:text-ink-primary"
       }`}
     >
-      <span className={`grid h-4 w-4 shrink-0 place-items-center ${active ? "text-brand" : ""}`}>
+      {active ? (
+        <span className="absolute inset-y-2 left-0 w-0.5 animate-fade rounded-full bg-brand" />
+      ) : null}
+      <span
+        className={`grid h-4 w-4 shrink-0 place-items-center transition-transform duration-200 ease-out-quint group-hover/nav:scale-105 ${
+          active ? "text-brand" : ""
+        }`}
+      >
         {icon}
       </span>
       {!collapsed ? (

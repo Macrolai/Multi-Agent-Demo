@@ -2,7 +2,15 @@ export type AgentKey = "macro" | "mark" | "michael" | "martin" | "max";
 
 export const AGENTS: Record<
   AgentKey,
-  { key: AgentKey; name: string; role: string; color: string; purpose: string }
+  {
+    key: AgentKey;
+    name: string;
+    role: string;
+    color: string;
+    purpose: string;
+    /** Sample request shown in the global composer, aligned with the role's actual output. */
+    hint: string;
+  }
 > = {
   macro: {
     key: "macro",
@@ -10,6 +18,7 @@ export const AGENTS: Record<
     role: "拆解与协调",
     color: "#425ce1",
     purpose: "计划与汇总",
+    hint: "直接描述目标，Macro 会拆解任务并汇总结果",
   },
   mark: {
     key: "mark",
@@ -17,6 +26,7 @@ export const AGENTS: Record<
     role: "产品与需求",
     color: "#8a5cf6",
     purpose: "需求说明",
+    hint: "把目标整理成一页可验收的需求说明",
   },
   michael: {
     key: "michael",
@@ -24,6 +34,7 @@ export const AGENTS: Record<
     role: "架构与技术方案",
     color: "#0e8a8a",
     purpose: "技术方案",
+    hint: "给出页面结构与接口约定的技术方案",
   },
   martin: {
     key: "martin",
@@ -31,6 +42,7 @@ export const AGENTS: Record<
     role: "实现与交付",
     color: "#c26a1f",
     purpose: "实现说明",
+    hint: "把方案拆成可执行、可自测的实现步骤",
   },
   max: {
     key: "max",
@@ -38,6 +50,7 @@ export const AGENTS: Record<
     role: "测试与质量",
     color: "#2f7d4f",
     purpose: "测试报告",
+    hint: "列出测试计划、回归范围与风险",
   },
 };
 
@@ -47,6 +60,17 @@ export const WORKER_ORDER: Exclude<AgentKey, "macro">[] = [
   "martin",
   "max",
 ];
+
+/** Display order for the per-agent hints in the global composer. */
+export const AGENT_HINT_ORDER: AgentKey[] = ["macro", ...WORKER_ORDER];
+
+/**
+ * Text shown for a hint. Macro is the implicit orchestrator, so its hint works
+ * without a mention; worker hints show the direct @mention.
+ */
+export function agentHintText(key: AgentKey): string {
+  return key === "macro" ? AGENTS[key].hint : `@${AGENTS[key].name} ${AGENTS[key].hint}`;
+}
 
 export interface PlannedTask {
   assigneeKey: Exclude<AgentKey, "macro">;
@@ -67,7 +91,8 @@ export function isAgentKey(value: string): value is AgentKey {
 }
 
 export function directMention(input: string): Exclude<AgentKey, "macro"> | null {
-  const match = input.trim().match(/^@(mark|michael|martin|max)\b/i);
+  // Mentions may be inserted anywhere in the composer text, not only at the start.
+  const match = input.match(/@(mark|michael|martin|max)\b/i);
   if (!match) return null;
   return match[1].toLowerCase() as Exclude<AgentKey, "macro">;
 }
@@ -269,8 +294,8 @@ export function generateAgentMarkdown(
 ): string {
   const base = generateAgentMarkdownCore(agent, goal, project);
   if (!referenceText?.trim()) return base;
-  const excerpt = referenceText.length > 1500 ? `${referenceText.slice(0, 1500)}\n（参考资料已截断）` : referenceText;
-  return `${base}\n\n### 参考资料\n${excerpt}`;
+  // 上下文预算由 lib/context.ts 统一负责，离线生成不再二次截断。
+  return `${base}\n\n### 参考资料\n${referenceText}`;
 }
 
 export function generateMacroSummary(

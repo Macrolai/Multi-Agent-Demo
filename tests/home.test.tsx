@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HomeStart } from "@/components/home-start";
+import { AGENTS, AGENT_HINT_ORDER, agentHintText } from "@/lib/agents";
 
 const nav = vi.hoisted(() => ({ push: vi.fn(), refresh: vi.fn() }));
 
@@ -46,19 +47,46 @@ describe("home start state", () => {
     expect(greeting.textContent).not.toContain("项目项目");
   });
 
-  it("fills the composer from an example without sending it", async () => {
-    const user = userEvent.setup();
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
+  it("rotates every agent hint inside the composer input and never shows 试试", () => {
+    vi.useFakeTimers();
+    try {
+      render(<HomeStart />);
+
+      expect(screen.queryByText(/试试/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /填入提示语/ })).not.toBeInTheDocument();
+
+      const hint = screen.getByTestId("animated-placeholder");
+      const phrases = AGENT_HINT_ORDER.map((key) => agentHintText(key));
+      const seen = new Set<string>();
+      for (let step = 0; step < 400; step += 1) {
+        act(() => {
+          vi.advanceTimersByTime(100);
+        });
+        const text = hint.textContent ?? "";
+        for (const phrase of phrases) {
+          if (text.includes(phrase)) seen.add(phrase);
+        }
+      }
+
+      for (const phrase of phrases) {
+        expect(seen.has(phrase)).toBe(true);
+      }
+      expect(phrases).toEqual(
+        expect.arrayContaining([`@Mark ${AGENTS.mark.hint}`, `@Max ${AGENTS.max.hint}`]),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("describes every agent's role for assistive technology", () => {
     render(<HomeStart />);
 
-    await user.click(screen.getByRole("button", { name: "帮我做一份登录页改版方案" }));
-
-    expect(screen.getByRole("textbox", { name: "描述目标" })).toHaveValue(
-      "帮我做一份登录页改版方案",
-    );
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(nav.push).not.toHaveBeenCalled();
+    for (const key of AGENT_HINT_ORDER) {
+      expect(
+        screen.getByText(new RegExp(`${AGENTS[key].name} 负责${AGENTS[key].role}`)),
+      ).toBeInTheDocument();
+    }
   });
 
   it("creates a normal task and posts the first message on send", async () => {

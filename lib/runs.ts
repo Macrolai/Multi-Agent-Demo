@@ -2,21 +2,94 @@ import { randomUUID } from "node:crypto";
 import {
   type AgentKey,
   AGENTS,
-  generateAgentMarkdown,
-  generateMacroSummary,
-  planRun,
+  directMention,
   type ProjectContext,
 } from "@/lib/agents";
+import {
+  createRunPlan,
+  type PlanOutcome,
+  type PlannedTask,
+} from "@/lib/planning";
+import {
+  generateMacroOutput,
+  generateWorkerOutput,
+  type AgentReply,
+  type LlmConfig,
+  type LlmStreamer,
+  type LlmStreamHooks,
+} from "@/lib/llm";
+import { effectiveLlmConfig } from "@/lib/settings";
+import { queueConversationSummary } from "@/lib/history-summary";
 import { addUserMessage, type ConversationSummary, getConversation } from "@/lib/conversations";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
-import { buildRunContext, linkMessageInputs } from "@/lib/attachments";
+import { linkMessageInputs } from "@/lib/attachments";
+import {
+  buildContextBundle,
+  buildContextBundleForMessage,
+  getRunContextView,
+  loadMessageContextBundle,
+  loadRunContextBundle,
+  parseContextPriority,
+  saveMessageContextSnapshot,
+  saveRunContext,
+  type ContextBundle,
+  type RunContextView,
+} from "@/lib/context";
 import {
   finalizeRunArtifactStatus,
   rebuildProjectReadme,
   writeArtifact,
 } from "@/lib/artifacts";
 import { appendEvent, listRunEvents, type RunEventView } from "@/lib/run-events";
+import {
+  acquireRunLease,
+  beginTaskAttempt,
+  beginSideEffect,
+  cancelTaskAttempt,
+  claimTaskAttempt,
+  completeTaskAttempt,
+  digestText,
+  DEFAULT_HEARTBEAT_MS,
+  failTaskAttempt,
+  finishSideEffect,
+  getWorkerId,
+  heartbeatTaskAttempt,
+  listAttemptsForRun,
+  listCheckpointsForRun,
+  recordCheckpoint,
+  recoverOrphanedAttempts,
+  releaseRunLease,
+  releaseTaskAttemptForRetry,
+  renewRunLease,
+  taskCorrelationId,
+  type TaskAttempt,
+  type TaskCheckpoint,
+} from "@/lib/attempts";
+import {
+  acknowledgeMessagesForTask,
+  consumeMessagesForTask,
+  deadLetterMessagesForTask,
+  listMessagesForRun,
+  renderHandoffText,
+  sendAgentMessage,
+  type AgentMessage,
+} from "@/lib/mailbox";
+import {
+  globalSemaphore,
+  resolveConcurrency,
+  type ConcurrencyConfig,
+} from "@/lib/concurrency";
+import {
+  classifyError,
+  classifyErrorMessage,
+  demoInjectedFailure,
+  leaseExpiredFailure,
+  mergeRetryPolicy,
+  retryDelayMs,
+  shouldRetry,
+  type RetryPolicy,
+} from "@/lib/run-errors";
 
 export { appendEvent, listRunEvents };
 export type { RunEventView } from "@/lib/run-events";
@@ -29,11 +102,14 @@ export interface RunSummary {
   conversationId: string;
   triggerType: string;
   triggerId: string | null;
+  triggerMessageId: string | null;
   userInput: string;
   mode: string;
   status: RunStatus;
   cancelRequested: boolean;
   artifactWriteStatus: string | null;
+  planSource: string | null;
+  planError: string | null;
   errorMessage: string | null;
   startedAt: string | null;
   finishedAt: string | null;
@@ -46,6 +122,20 @@ export interface RunTask {
   assigneeKey: Exclude<AgentKey, "macro">;
   status: TaskStatus;
   outputMd: string | null;
+  goalMd: string | null;
+  rationale: string | null;
+  instructionsMd: string | null;
+  acceptanceCriteria: string[];
+  dependsOn: string[];
+  /** 产出用途（恢复执行时不再依赖内存中的 Plan）。 */
+  purpose: string | null;
+  errorClass: string | null;
+  errorMessage: string | null;
+  /** 阶段 2：DAG 就绪状态。todo 且依赖全部成功时为 true。 */
+  ready: boolean;
+  /** 尚未满足的前置任务 id，用于页面展示“等待依赖”。 */
+  blockedBy: string[];
+  attemptCount: number;
   sortOrder: number;
 }
 
@@ -54,11 +144,14 @@ interface RunRow {
   conversation_id: string;
   trigger_type: string;
   trigger_id: string | null;
+  trigger_message_id: string | null;
   user_input: string;
   mode: string;
   status: RunStatus;
   cancel_requested: number;
   artifact_write_status: string | null;
+  plan_source: string | null;
+  plan_error: string | null;
   error_message: string | null;
   started_at: string | null;
   finished_at: string | null;
@@ -71,6 +164,14 @@ interface TaskRow {
   assignee_key: Exclude<AgentKey, "macro">;
   status: TaskStatus;
   output_md: string | null;
+  goal_md: string | null;
+  rationale: string | null;
+  instructions_md: string | null;
+  acceptance_md: string | null;
+  depends_on: string | null;
+  purpose: string | null;
+  error_class: string | null;
+  error_message: string | null;
   sort_order: number;
 }
 
@@ -80,11 +181,14 @@ export function toRun(row: RunRow): RunSummary {
     conversationId: row.conversation_id,
     triggerType: row.trigger_type,
     triggerId: row.trigger_id,
+    triggerMessageId: row.trigger_message_id,
     userInput: row.user_input,
     mode: row.mode,
     status: row.status,
     cancelRequested: row.cancel_requested === 1,
     artifactWriteStatus: row.artifact_write_status,
+    planSource: row.plan_source,
+    planError: row.plan_error,
     errorMessage: row.error_message,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
@@ -99,8 +203,31 @@ function toTask(row: TaskRow): RunTask {
     assigneeKey: row.assignee_key,
     status: row.status,
     outputMd: row.output_md,
+    goalMd: row.goal_md,
+    rationale: row.rationale,
+    instructionsMd: row.instructions_md,
+    acceptanceCriteria: parseStringArray(row.acceptance_md),
+    dependsOn: parseStringArray(row.depends_on),
+    purpose: row.purpose,
+    errorClass: row.error_class,
+    errorMessage: row.error_message,
+    ready: row.status === "todo",
+    blockedBy: [],
+    attemptCount: 0,
     sortOrder: row.sort_order,
   };
+}
+
+function parseStringArray(value: string | null): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 export function getRun(db: DB, id: string): RunSummary | null {
@@ -119,7 +246,25 @@ export function listRunTasks(db: DB, runId: string): RunTask[] {
   const rows = db
     .prepare("SELECT * FROM task WHERE run_id = ? ORDER BY sort_order ASC")
     .all(runId) as TaskRow[];
-  return rows.map(toTask);
+  const done = new Set(
+    rows.filter((row) => row.status === "done").map((row) => row.id),
+  );
+  const attemptCounts = new Map(
+    (
+      db
+        .prepare(
+          "SELECT task_id, COUNT(*) AS value FROM task_attempt WHERE run_id = ? GROUP BY task_id",
+        )
+        .all(runId) as { task_id: string; value: number }[]
+    ).map((row) => [row.task_id, row.value]),
+  );
+  return rows.map((row) => {
+    const task = toTask(row);
+    task.blockedBy = task.dependsOn.filter((dependency) => !done.has(dependency));
+    task.ready = task.status === "todo" && task.blockedBy.length === 0;
+    task.attemptCount = attemptCounts.get(task.id) ?? 0;
+    return task;
+  });
 }
 
 function projectContext(
@@ -165,24 +310,48 @@ export function startRunForConversation(
   db: DB,
   conversationId: string,
   content: string,
-  inputs: { attachmentIds?: unknown; contextRefIds?: unknown } = {},
+  inputs: {
+    attachmentIds?: unknown;
+    contextRefIds?: unknown;
+    contextRefMessageIds?: unknown;
+    replyToMessageId?: unknown;
+    contextPriority?: unknown;
+  } = {},
 ): { ok: true; value: StartRunResult & { warnings: string[] } } | { ok: false; code: string; message: string; status: number } {
   const cleanedContent = content.replace(/\[fail:(mark|michael|martin|max)\]\s*/gi, "").trim();
   const visibleContent = cleanedContent || content;
-  const added = addUserMessage(db, conversationId, visibleContent);
+  const added = addUserMessage(db, conversationId, visibleContent, {
+    replyToMessageId:
+      typeof inputs.replyToMessageId === "string" ? inputs.replyToMessageId : null,
+  });
   if (!added.ok) return added;
 
   const { warnings } = linkMessageInputs(db, added.message.id, conversationId, inputs);
 
-  const plan = planRun(content);
+  // 发送时固化上下文：引用、附件、引用回复与历史在此刻固定，Run/重试优先复用。
+  try {
+    const bundled = buildContextBundleForMessage(db, added.message.id, {
+      priority: parseContextPriority(inputs.contextPriority),
+    });
+    saveMessageContextSnapshot(db, added.message.id, bundled, "send_snapshot");
+  } catch (error) {
+    console.error("send-time context snapshot failed", error);
+  }
+
   const now = nowIso();
   const runId = `run_${randomUUID()}`;
   db.prepare(
     `INSERT INTO run
-      (id, conversation_id, trigger_type, trigger_id, user_input, mode, status,
+      (id, conversation_id, trigger_type, trigger_id, trigger_message_id, user_input, mode, status,
        cancel_requested, artifact_write_status, started_at, finished_at)
-     VALUES (?, ?, 'user', NULL, ?, ?, 'queued', 0, NULL, NULL, NULL)`,
-  ).run(runId, conversationId, content, plan.kind === "decompose" ? "decompose" : "direct");
+     VALUES (?, ?, 'user', NULL, ?, ?, ?, 'queued', 0, NULL, NULL, NULL)`,
+  ).run(
+    runId,
+    conversationId,
+    added.message.id,
+    content,
+    directMention(content) ? "direct" : "decompose",
+  );
   db.prepare("UPDATE message SET run_id = ? WHERE id = ?").run(runId, added.message.id);
 
   const run = getRun(db, runId)!;
@@ -216,19 +385,25 @@ export function createRun(
   db: DB,
   conversationId: string,
   input: string,
-  options: { triggerType?: "user" | "schedule"; triggerId?: string | null; mode?: string } = {},
+  options: {
+    triggerType?: "user" | "schedule";
+    triggerId?: string | null;
+    triggerMessageId?: string | null;
+    mode?: string;
+  } = {},
 ): RunSummary {
   const id = `run_${randomUUID()}`;
   db.prepare(
     `INSERT INTO run
-      (id, conversation_id, trigger_type, trigger_id, user_input, mode, status,
+      (id, conversation_id, trigger_type, trigger_id, trigger_message_id, user_input, mode, status,
        cancel_requested, artifact_write_status, started_at, finished_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL)`,
   ).run(
     id,
     conversationId,
     options.triggerType ?? "user",
     options.triggerId ?? null,
+    options.triggerMessageId ?? null,
     input,
     options.mode ?? "decompose",
   );
@@ -238,8 +413,12 @@ export function createRun(
 export function requestStop(db: DB, runId: string): RunSummary | null {
   const run = getRun(db, runId);
   if (!run) return null;
-  if (run.status === "queued" || run.status === "running") {
+  if ((run.status === "queued" || run.status === "running") && !run.cancelRequested) {
+    // 取消是持久化事实：先落库，Worker 在任务边界与生成前后协作式检查。
     db.prepare("UPDATE run SET cancel_requested = 1 WHERE id = ?").run(runId);
+    appendEvent(db, runId, "run.cancel_requested", {
+      payload: { requestedAt: nowIso() },
+    });
   }
   return getRun(db, runId);
 }
@@ -254,12 +433,25 @@ export function listRunsForConversation(db: DB, conversationId: string): RunSumm
 export interface RunDetail extends RunSummary {
   tasks: RunTask[];
   events: RunEventView[];
+  attempts: TaskAttempt[];
+  checkpoints: TaskCheckpoint[];
+  /** 阶段 2：持久化 mailbox，页面/审计可还原显式 handoff 与死信。 */
+  messages: AgentMessage[];
+  context: RunContextView | null;
 }
 
 export function getRunDetail(db: DB, runId: string): RunDetail | null {
   const run = getRun(db, runId);
   if (!run) return null;
-  return { ...run, tasks: listRunTasks(db, runId), events: listRunEvents(db, runId) };
+  return {
+    ...run,
+    tasks: listRunTasks(db, runId),
+    events: listRunEvents(db, runId),
+    attempts: listAttemptsForRun(db, runId),
+    checkpoints: listCheckpointsForRun(db, runId),
+    messages: listMessagesForRun(db, runId),
+    context: getRunContextView(db, runId),
+  };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -279,11 +471,140 @@ function insertAgentMessage(
   runId: string,
   agentKey: AgentKey,
   content: string,
+  thinking: string | null = null,
 ): void {
   db.prepare(
-    `INSERT INTO message (id, conversation_id, sender_type, sender_key, content_md, run_id, created_at)
-     VALUES (?, ?, 'agent', ?, ?, ?, ?)`,
-  ).run(`msg_${randomUUID()}`, conversationId, agentKey, content, runId, nowIso());
+    `INSERT INTO message (id, conversation_id, sender_type, sender_key, content_md, thinking_md, run_id, created_at)
+     VALUES (?, ?, 'agent', ?, ?, ?, ?, ?)`,
+  ).run(
+    `msg_${randomUUID()}`,
+    conversationId,
+    agentKey,
+    content,
+    thinking?.trim() ? thinking : null,
+    runId,
+    nowIso(),
+  );
+}
+
+interface CollectedReply {
+  text: string;
+  thinking: string;
+  cancelled: boolean;
+  /** 适配层回退时保留的可读失败原因；纯离线降级为空。 */
+  error: string | null;
+}
+
+/**
+ * 执行一次 Agent 生成：LLM 可用时流式产出思考与正文事件；
+ * 不可用时回退到离线确定性输出，并按原节奏分块，保持前端体验一致。
+ */
+async function collectReply(
+  db: DB,
+  runId: string,
+  agentKey: AgentKey,
+  taskId: string | null,
+  generate: (hooks: LlmStreamHooks, config: LlmConfig | null) => Promise<AgentReply>,
+  delay: number,
+  trackCancellation = true,
+  attemptMeta: { attemptId: string | null; correlationId: string | null } = {
+    attemptId: null,
+    correlationId: null,
+  },
+): Promise<CollectedReply> {
+  let cancelled = false;
+  const isCancelled = () => {
+    if (!trackCancellation) return false;
+    if (getRun(db, runId)?.cancelRequested) {
+      cancelled = true;
+      return true;
+    }
+    return false;
+  };
+
+  const reply = await generate(
+    {
+      isCancelled,
+      sessionId: getRun(db, runId)?.conversationId ?? runId,
+      onThinking: (text) => {
+        if (!text) return;
+        appendEvent(db, runId, "agent.thinking", {
+          agentKey,
+          taskId,
+          attemptId: attemptMeta.attemptId,
+          correlationId: attemptMeta.correlationId,
+          payload: { text },
+        });
+      },
+      onDelta: (text) => {
+        if (!text) return;
+        appendEvent(db, runId, "agent.delta", {
+          agentKey,
+          taskId,
+          attemptId: attemptMeta.attemptId,
+          correlationId: attemptMeta.correlationId,
+          payload: { text },
+        });
+      },
+    },
+    // 每次生成时重新读取配置：页面保存新配置后，后续 Run 立即生效。
+    effectiveLlmConfig(db),
+  );
+
+  if (reply.source === "fallback" && reply.error) {
+    appendEvent(db, runId, "agent.fallback", {
+      agentKey,
+      taskId,
+      attemptId: attemptMeta.attemptId,
+      correlationId: attemptMeta.correlationId,
+      payload: { reason: reply.error },
+    });
+  }
+  // 只有真正的离线降级（无失败原因）才按节奏回放正文；
+  // 配置了 LLM 但调用失败时交由任务级重试/失败处置，不把降级文本当成产出。
+  if (reply.source === "fallback" && !reply.error && !cancelled) {
+    for (const chunk of chunkText(reply.text)) {
+      if (isCancelled()) break;
+      appendEvent(db, runId, "agent.delta", {
+        agentKey,
+        taskId,
+        attemptId: attemptMeta.attemptId,
+        correlationId: attemptMeta.correlationId,
+        payload: { text: chunk },
+      });
+      if (delay > 0) await sleep(delay);
+    }
+  }
+
+  return { text: reply.text, thinking: reply.thinking, cancelled, error: reply.error ?? null };
+}
+
+async function generateSummary(
+  db: DB,
+  runId: string,
+  input: string,
+  completed: { agentKey: AgentKey; title: string; output?: string }[],
+  failed: { agentKey: AgentKey; title: string } | null,
+  cancelled: boolean,
+  streamer?: LlmStreamer,
+  contextText?: string,
+): Promise<{ summary: string; thinking: string }> {
+  const reply = await collectReply(
+    db,
+    runId,
+    "macro",
+    null,
+    (hooks, config) =>
+      generateMacroOutput(
+        { kind: "summary", goal: input, completed, failed, cancelled, contextText },
+        hooks,
+        streamer,
+        config,
+      ),
+    0,
+    false,
+  );
+  return { summary: reply.text, thinking: reply.thinking };
 }
 
 function setRunStatus(db: DB, runId: string, status: RunStatus, errorMessage: string | null = null) {
@@ -304,8 +625,11 @@ function skipRemaining(
 ): void {
   for (let index = fromIndex; index < tasks.length; index += 1) {
     const task = tasks[index];
-    if (task.status === "todo") {
-      db.prepare("UPDATE task SET status = 'skipped' WHERE id = ?").run(task.id);
+    // 本地 tasks 是调度快照；以数据库当前状态为准，避免把已完成/失败的任务改写成 skipped。
+    const result = db
+      .prepare("UPDATE task SET status = 'skipped' WHERE id = ? AND status = 'todo'")
+      .run(task.id);
+    if (result.changes === 1) {
       appendEvent(db, run.id, "task.skipped", {
         agentKey: task.assigneeKey,
         taskId: task.id,
@@ -319,10 +643,78 @@ export interface ExecuteOptions {
   chunkDelayMs?: number;
   failAgent?: Exclude<AgentKey, "macro">;
   directAgent?: Exclude<AgentKey, "macro">;
+  /** 测试注入用；生产环境使用 OpenAI-compatible 流式客户端。 */
+  llmStreamer?: LlmStreamer;
+  /** 规划阶段的测试注入；未提供时回退 llmStreamer 或真实客户端。 */
+  planStreamer?: LlmStreamer;
+  /** 重试场景：优先复用该 Run 已持久化的上下文快照。 */
+  reuseContextFromRunId?: string;
+  /** 历史摘要异步生成的测试注入。 */
+  summaryStreamer?: LlmStreamer;
+  /** 阶段 1：失败重试策略（maxAttempts 为任务级总尝试次数）。 */
+  retryPolicy?: Partial<RetryPolicy>;
+  /** 阶段 2：并发池上限；未提供时读取 ATOMS_ORCHESTRATOR_CONCURRENCY 等环境变量。 */
+  concurrency?: Partial<ConcurrencyConfig>;
+  /** 测试注入：完成第 N 个任务后模拟进程退出，用于验证断点恢复。 */
+  interruptAfterTask?: number;
 }
 
-/** Serial orchestrator: Macro plan → Mark → Michael → Martin → Max → summary. */
+function scheduleConversationSummary(
+  db: DB,
+  conversationId: string,
+  streamer?: LlmStreamer,
+): void {
+  const pending = queueConversationSummary(db, conversationId, { streamer });
+  pending?.catch((error) => {
+    console.error("conversation summary generation failed", error);
+  });
+}
+
+const activeExecutions = new Map<string, number>();
+const RUN_LEASE_RENEW_MS = 15_000;
+
+/**
+ * 多 Worker 入口：Run 级编排租约 + 进程内去重。
+ * 同一 Run 跨进程只有一个编排者；任务级原子领取仍是最终正确性边界。
+ */
 export async function executeRun(
+  db: DB,
+  runId: string,
+  options: ExecuteOptions = {},
+): Promise<RunSummary> {
+  const existing = getRun(db, runId);
+  if (!existing) throw new Error(`run not found: ${runId}`);
+  if (["done", "failed", "cancelled"].includes(existing.status)) return existing;
+  if (activeExecutions.has(runId)) return existing;
+
+  const workerId = getWorkerId();
+  const lease = acquireRunLease(db, { runId, workerId });
+  if (lease !== "acquired") return getRun(db, runId)!;
+
+  activeExecutions.set(runId, 1);
+  const renew = setInterval(() => {
+    try {
+      renewRunLease(db, { runId, workerId });
+    } catch {
+      // 续租失败由租约扫描接管，不改变业务状态。
+    }
+  }, RUN_LEASE_RENEW_MS);
+  renew.unref?.();
+  try {
+    return await executeRunBody(db, runId, options);
+  } finally {
+    clearInterval(renew);
+    activeExecutions.delete(runId);
+    try {
+      releaseRunLease(db, runId, workerId);
+    } catch {
+      // 释放失败时租约到期后由扫描回收。
+    }
+  }
+}
+
+/** Serial/DAG orchestrator with durable Attempt records, checkpoints and restart recovery. */
+async function executeRunBody(
   db: DB,
   runId: string,
   options: ExecuteOptions = {},
@@ -336,276 +728,914 @@ export async function executeRun(
 
   const delay = options.chunkDelayMs ?? 35;
   const context = projectContext(db, run.conversationId);
-  const runContext = buildRunContext(db, runId);
   const input = run.userInput;
-  let plan = planRun(input);
-  if (options.directAgent) {
-    const agent = options.directAgent;
-    plan = {
-      kind: "direct",
-      tasks: [
-        {
-          assigneeKey: agent,
-          title: `直接执行：${AGENTS[agent].purpose}`,
-          purpose: AGENTS[agent].purpose,
-          fileName: `${agent}-${AGENTS[agent].purpose}.md`,
-        },
-      ],
-    };
-  }
   const failToken = input.match(/\[fail:(mark|michael|martin|max)\]/)?.[1] as
     | Exclude<AgentKey, "macro">
     | undefined;
   const failAgent = options.failAgent ?? failToken ?? null;
+  const retryPolicy = mergeRetryPolicy(options.retryPolicy);
+  const workerId = getWorkerId();
 
-  db.prepare("UPDATE run SET status = 'running', started_at = ? WHERE id = ?").run(
-    nowIso(),
-    runId,
-  );
-  appendEvent(db, runId, "run.started", { payload: { input } });
+  const existingTasks = listRunTasks(db, runId);
+  const resuming = existingTasks.length > 0;
+  let contextBundle: ContextBundle;
+  let tasks: RunTask[];
 
-  if (plan.kind === "answer") {
-    appendEvent(db, runId, "agent.started", { agentKey: "macro" });
-    const answer = [
-      "## 直接回答",
-      "",
-      `关于「${input.trim()}」：这是一个可以直接回答的问题。当前 Demo 建议先明确目标与验收标准，再决定是否拆分给团队。`,
-      "",
-      "如果你希望推进成可交付结果，把目标写得具体一些（例如要改哪个页面、面向谁），Macro 会拆成需求、方案、实现与测试四步。",
-    ].join("\n");
-    for (const chunk of chunkText(answer)) {
-      appendEvent(db, runId, "agent.delta", { agentKey: "macro", payload: { text: chunk } });
-      if (delay > 0) await sleep(delay);
-      if (getRun(db, runId)?.cancelRequested) {
-        setRunStatus(db, runId, "cancelled");
-        appendEvent(db, runId, "run.cancelled", {});
-        return getRun(db, runId)!;
+  if (resuming) {
+    // 断点恢复：计划与任务已持久化，不重新规划，也不重跑已完成任务。
+    appendEvent(db, runId, "run.resumed", {
+      payload: {
+        taskCount: existingTasks.length,
+        done: existingTasks.filter((task) => task.status === "done").length,
+      },
+    });
+    const leaseExpired = leaseExpiredFailure();
+    const recovered = recoverOrphanedAttempts(
+      db,
+      runId,
+      {
+        errorClass: leaseExpired.errorClass,
+        errorCode: leaseExpired.code,
+        errorMessage: leaseExpired.message,
+      },
+      { workerId },
+    );
+    for (const item of recovered) {
+      appendEvent(db, runId, "attempt.lost", {
+        taskId: item.attempt.taskId,
+        attemptId: item.attempt.id,
+        correlationId: taskCorrelationId(runId, item.attempt.taskId),
+        payload: {
+          attemptNo: item.attempt.attemptNo,
+          errorClass: item.attempt.errorClass,
+          retry: item.retry,
+        },
+      });
+    }
+    tasks = listRunTasks(db, runId);
+    const savedContext = loadRunContextBundle(db, runId);
+    if (savedContext) {
+      contextBundle = savedContext;
+    } else {
+      contextBundle = buildContextBundle(db, runId);
+      saveRunContext(db, runId, contextBundle, "live");
+      appendEvent(db, runId, "context.ready", {
+        payload: {
+          version: contextBundle.version,
+          source: "live",
+          budgetChars: contextBundle.budgetChars,
+          usedChars: contextBundle.usedChars,
+          truncated: contextBundle.truncated,
+          warningCount: contextBundle.warnings.length,
+        },
+      });
+    }
+  } else {
+    db.prepare("UPDATE run SET status = 'running', started_at = ? WHERE id = ?").run(
+      nowIso(),
+      runId,
+    );
+    appendEvent(db, runId, "run.started", { payload: { input } });
+
+    // 上下文优先级：发送时快照 > 重试原 Run 快照 > 实时重建。
+    const triggerMessageId =
+      run.triggerMessageId ??
+      (
+        db
+          .prepare(
+            "SELECT id FROM message WHERE run_id = ? AND sender_type = 'user' ORDER BY rowid ASC LIMIT 1",
+          )
+          .get(runId) as { id: string } | undefined
+      )?.id ??
+      null;
+    const messageBundle = triggerMessageId
+      ? loadMessageContextBundle(db, triggerMessageId)
+      : null;
+    const reusedRunBundle =
+      !messageBundle && options.reuseContextFromRunId
+        ? loadRunContextBundle(db, options.reuseContextFromRunId)
+        : null;
+    contextBundle = messageBundle ?? reusedRunBundle ?? buildContextBundle(db, runId);
+    const contextSource = messageBundle
+      ? "message_snapshot"
+      : reusedRunBundle
+        ? "run_snapshot"
+        : "live";
+    saveRunContext(db, runId, contextBundle, contextSource);
+    appendEvent(db, runId, "context.ready", {
+      payload: {
+        version: contextBundle.version,
+        source: contextSource,
+        budgetChars: contextBundle.budgetChars,
+        usedChars: contextBundle.usedChars,
+        truncated: contextBundle.truncated,
+        warningCount: contextBundle.warnings.length,
+        reusedFrom: messageBundle
+          ? triggerMessageId
+          : reusedRunBundle
+            ? options.reuseContextFromRunId
+            : null,
+        sections: contextBundle.sections.map((section) => ({
+          kind: section.kind,
+          originalChars: section.originalChars,
+          usedChars: section.usedChars,
+          truncated: section.truncated,
+        })),
+      },
+    });
+    for (const warning of contextBundle.warnings) {
+      appendEvent(db, runId, "context.warning", {
+        payload: {
+          code: warning.code,
+          section: warning.section,
+          severity: warning.severity,
+          message: warning.message,
+        },
+      });
+    }
+
+    // Macro 先根据真实需求生成动态计划；显式 @ 指定与短问答保持确定性。
+    let plan: PlanOutcome;
+    if (options.directAgent) {
+      plan = await createRunPlan(input, {
+        config: null,
+        directAgent: options.directAgent,
+        contextText: contextBundle.renderedText,
+      });
+    } else {
+      appendEvent(db, runId, "run.planning", { agentKey: "macro", payload: { input } });
+      let planningThinking = "";
+      plan = await createRunPlan(input, {
+        config: effectiveLlmConfig(db),
+        streamer: options.planStreamer ?? options.llmStreamer,
+        sessionId: run.conversationId,
+        project: context,
+        contextText: contextBundle.renderedText,
+        // 规划思考聚合为一条事件，避免大量增量事件把 plan.created 挤出历史窗口。
+        onThinking: (text) => {
+          planningThinking += text;
+        },
+        isCancelled: () => Boolean(getRun(db, runId)?.cancelRequested),
+      });
+      if (planningThinking.trim()) {
+        appendEvent(db, runId, "agent.thinking", {
+          agentKey: "macro",
+          payload: { text: planningThinking },
+        });
       }
     }
-    insertAgentMessage(db, run.conversationId, runId, "macro", answer);
-    appendEvent(db, runId, "agent.message", { agentKey: "macro", payload: { text: answer } });
-    setRunStatus(db, runId, "done");
-    appendEvent(db, runId, "run.completed", { payload: { summary: answer } });
-    db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
-      nowIso(),
-      run.conversationId,
-    );
-    return getRun(db, runId)!;
-  }
-
-  const now = nowIso();
-  const tasks: RunTask[] = plan.tasks.map((task, index) => {
-    const id = `task_${randomUUID()}`;
-    db.prepare(
-      `INSERT INTO task (id, run_id, title, assignee_key, status, output_md, sort_order)
-       VALUES (?, ?, ?, ?, 'todo', NULL, ?)`,
-    ).run(id, runId, task.title, task.assigneeKey, index + 1);
-    return {
-      id,
+    db.prepare("UPDATE run SET plan_source = ?, plan_error = ? WHERE id = ?").run(
+      plan.source,
+      plan.error ?? null,
       runId,
-      title: task.title,
-      assigneeKey: task.assigneeKey,
-      status: "todo",
-      outputMd: null,
-      sortOrder: index + 1,
-    };
-  });
+    );
 
-  appendEvent(db, runId, "plan.created", {
-    agentKey: "macro",
-    payload: {
-      title: plan.kind === "direct" ? "直接执行" : `我把目标拆成 ${tasks.length} 项`,
-      tasks: tasks.map((task) => ({
-        id: task.id,
+    if (plan.kind === "answer") {
+      appendEvent(db, runId, "agent.started", { agentKey: "macro" });
+      const reply = await collectReply(
+        db,
+        runId,
+        "macro",
+        null,
+        (hooks, config) =>
+          generateMacroOutput(
+            { kind: "answer", goal: input, contextText: contextBundle.renderedText },
+            hooks,
+            options.llmStreamer,
+            config,
+          ),
+        delay,
+      );
+      if (reply.cancelled || getRun(db, runId)?.cancelRequested) {
+        setRunStatus(db, runId, "cancelled");
+        appendEvent(db, runId, "run.cancelled", {});
+        scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
+        return getRun(db, runId)!;
+      }
+      insertAgentMessage(db, run.conversationId, runId, "macro", reply.text, reply.thinking);
+      appendEvent(db, runId, "agent.message", {
+        agentKey: "macro",
+        payload: { text: reply.text, thinking: reply.thinking },
+      });
+      setRunStatus(db, runId, "done");
+      appendEvent(db, runId, "run.completed", {
+        payload: { summary: reply.text, thinking: reply.thinking },
+      });
+      db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
+        nowIso(),
+        run.conversationId,
+      );
+      scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
+      return getRun(db, runId)!;
+    }
+
+    const planTasks: PlannedTask[] = plan.tasks;
+    const taskIds = planTasks.map(() => `task_${randomUUID()}`);
+    const idByPlanId = new Map(planTasks.map((task, index) => [task.id, taskIds[index]]));
+    tasks = planTasks.map((task, index) => {
+      const id = taskIds[index];
+      const dependsOn = task.dependsOn
+        .map((planId) => idByPlanId.get(planId))
+        .filter((value): value is string => Boolean(value));
+      db.prepare(
+        `INSERT INTO task
+          (id, run_id, title, assignee_key, status, output_md, goal_md, rationale,
+           instructions_md, acceptance_md, depends_on, purpose, max_attempts, sort_order)
+         VALUES (?, ?, ?, ?, 'todo', NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        runId,
+        task.title,
+        task.assigneeKey,
+        task.goal,
+        task.rationale,
+        task.instructions,
+        JSON.stringify(task.acceptanceCriteria),
+        JSON.stringify(dependsOn),
+        task.purpose,
+        retryPolicy.maxAttempts,
+        index + 1,
+      );
+      return {
+        id,
+        runId,
         title: task.title,
         assigneeKey: task.assigneeKey,
         status: "todo",
-      })),
-    },
-  });
-
-  if (context?.id) {
-    const planMarkdown = [
-      "## 计划",
-      "",
-      `目标：${input.trim()}`,
-      "",
-      ...tasks.map(
-        (task, index) =>
-          `${index + 1}. ${AGENTS[task.assigneeKey].name} · ${task.title}`,
-      ),
-    ].join("\n");
-    await writeArtifact(db, {
-      projectId: context.id,
-      conversationId: run.conversationId,
-      runId,
-      taskId: null,
-      agentKey: "macro",
-      seq: 0,
-      purpose: "计划",
-      contentMd: planMarkdown,
+        outputMd: null,
+        goalMd: task.goal,
+        rationale: task.rationale,
+        instructionsMd: task.instructions,
+        acceptanceCriteria: task.acceptanceCriteria,
+        dependsOn,
+        purpose: task.purpose,
+        errorClass: null,
+        errorMessage: null,
+        ready: dependsOn.length === 0,
+        blockedBy: dependsOn,
+        attemptCount: 0,
+        sortOrder: index + 1,
+      };
     });
+
+    appendEvent(db, runId, "plan.created", {
+      agentKey: "macro",
+      payload: {
+        title: plan.title,
+        source: plan.source,
+        fallbackReason: plan.error ?? null,
+        tasks: tasks.map((task) => ({
+          id: task.id,
+          title: task.title,
+          assigneeKey: task.assigneeKey,
+          status: "todo",
+          goal: task.goalMd,
+          rationale: task.rationale,
+          instructions: task.instructionsMd,
+          acceptanceCriteria: task.acceptanceCriteria,
+          dependsOn: task.dependsOn,
+        })),
+      },
+    });
+    recordCheckpoint(db, {
+      runId,
+      kind: "plan_created",
+      digest: digestText(JSON.stringify(plan.tasks)),
+      payload: { source: plan.source, taskCount: tasks.length },
+    });
+
+    if (context?.id) {
+      const planMarkdown = [
+        "## 计划",
+        "",
+        `目标：${input.trim()}`,
+        "",
+        ...tasks.map((task, index) => {
+          const positionById = new Map(tasks.map((item, i) => [item.id, i + 1]));
+          const dependencies = task.dependsOn
+            .map((id) => positionById.get(id))
+            .filter((value): value is number => Boolean(value));
+          return [
+            `${index + 1}. ${AGENTS[task.assigneeKey].name} · ${task.title}`,
+            `   - 目标：${task.goalMd ?? task.title}`,
+            `   - 分工：${task.rationale ?? "未说明"}`,
+            `   - 依赖：${dependencies.length ? dependencies.join("、") : "无"}`,
+          ].join("\n");
+        }),
+      ].join("\n");
+      await writeArtifact(db, {
+        projectId: context.id,
+        conversationId: run.conversationId,
+        runId,
+        taskId: null,
+        agentKey: "macro",
+        seq: 0,
+        purpose: "计划",
+        contentMd: planMarkdown,
+      });
+    }
   }
 
-  const completed: { agentKey: AgentKey; title: string }[] = [];
-
-  for (let index = 0; index < tasks.length; index += 1) {
-    const task = tasks[index];
-
-    if (getRun(db, runId)?.cancelRequested) {
-      skipRemaining(db, run, tasks, index, "用户已停止");
-      const summary = generateMacroSummary(input, completed, null, true);
-      insertAgentMessage(db, run.conversationId, runId, "macro", summary);
-      if (context?.id) {
-        await writeArtifact(db, {
-          projectId: context.id,
-          conversationId: run.conversationId,
-          runId,
-          taskId: null,
-          agentKey: "macro",
-          seq: 99,
-          purpose: "汇总",
-          contentMd: summary,
-        });
-      }
-      await persistRunArtifacts(db, runId, context?.id ?? null);
-      setRunStatus(db, runId, "cancelled");
-      appendEvent(db, runId, "run.cancelled", { payload: { summary } });
-      db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
-        nowIso(),
-        run.conversationId,
-      );
-      return getRun(db, runId)!;
-    }
-
-    db.prepare("UPDATE task SET status = 'running' WHERE id = ?").run(task.id);
-    appendEvent(db, runId, "agent.started", {
-      agentKey: task.assigneeKey,
-      taskId: task.id,
-      payload: { title: task.title },
-    });
-
-    if (failAgent === task.assigneeKey) {
-      db.prepare("UPDATE task SET status = 'failed' WHERE id = ?").run(task.id);
-      appendEvent(db, runId, "task.failed", {
+  const concurrency = resolveConcurrency(options.concurrency);
+  const globalPool = globalSemaphore(concurrency.global);
+  const completed: { agentKey: AgentKey; title: string; output: string }[] = [];
+  for (const task of tasks) {
+    if (task.status === "done") {
+      completed.push({
         agentKey: task.assigneeKey,
-        taskId: task.id,
-        payload: { code: "demo_injected_failure", message: "演示注入的失败" },
+        title: task.title,
+        output: task.outputMd ?? "",
       });
-      skipRemaining(db, run, tasks, index + 1, "上游任务失败");
-      const summary = generateMacroSummary(
-        input,
-        completed,
-        { agentKey: task.assigneeKey, title: task.title },
-        false,
-      );
-      insertAgentMessage(db, run.conversationId, runId, "macro", summary);
-      if (context?.id) {
-        await writeArtifact(db, {
-          projectId: context.id,
-          conversationId: run.conversationId,
-          runId,
-          taskId: null,
-          agentKey: "macro",
-          seq: 99,
-          purpose: "汇总",
-          contentMd: summary,
-        });
-      }
-      await persistRunArtifacts(db, runId, context?.id ?? null);
-      setRunStatus(db, runId, "failed", "demo_injected_failure");
-      appendEvent(db, runId, "run.failed", {
-        payload: {
-          summary,
-          failed_agent: task.assigneeKey,
-          failed_task_id: task.id,
-          error_code: "demo_injected_failure",
-        },
-      });
-      db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
-        nowIso(),
-        run.conversationId,
-      );
-      return getRun(db, runId)!;
     }
+  }
+  let completedThisExecution = 0;
 
-    const output = generateAgentMarkdown(task.assigneeKey, input, context, runContext.text);
-    let streamed = "";
-    for (const chunk of chunkText(output)) {
-      appendEvent(db, runId, "agent.delta", {
-        agentKey: task.assigneeKey,
-        taskId: task.id,
-        payload: { text: chunk },
-      });
-      streamed += chunk;
-      if (delay > 0) await sleep(delay);
-      if (getRun(db, runId)?.cancelRequested) {
-        db.prepare("UPDATE task SET status = 'skipped' WHERE id = ?").run(task.id);
-        appendEvent(db, runId, "task.skipped", {
-          agentKey: task.assigneeKey,
-          taskId: task.id,
-          payload: { reason: "用户已停止" },
-        });
-        skipRemaining(db, run, tasks, index + 1, "用户已停止");
-        const summary = generateMacroSummary(input, completed, null, true);
-        insertAgentMessage(db, run.conversationId, runId, "macro", summary);
-        if (context?.id) {
-          await writeArtifact(db, {
-            projectId: context.id,
-            conversationId: run.conversationId,
-            runId,
-            taskId: null,
-            agentKey: "macro",
-            seq: 99,
-            purpose: "汇总",
-            contentMd: summary,
-          });
-        }
-        await persistRunArtifacts(db, runId, context?.id ?? null);
-        setRunStatus(db, runId, "cancelled");
-        appendEvent(db, runId, "run.cancelled", { payload: { summary } });
-        db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
-          nowIso(),
-          run.conversationId,
-        );
-        return getRun(db, runId)!;
-      }
-    }
-
-    db.prepare("UPDATE task SET status = 'done', output_md = ? WHERE id = ?").run(
-      streamed,
-      task.id,
+  const finishCancelled = async (): Promise<void> => {
+    // 协作式取消：停止领取新任务，把从未开始的 todo 全部跳过。
+    skipRemaining(db, run, tasks, 0, "用户已停止");
+    const { summary, thinking } = await generateSummary(
+      db,
+      runId,
+      input,
+      completed,
+      null,
+      true,
+      options.llmStreamer,
+      contextBundle.renderedText,
     );
-    insertAgentMessage(db, run.conversationId, runId, task.assigneeKey, streamed);
-    appendEvent(db, runId, "agent.message", {
-      agentKey: task.assigneeKey,
-      taskId: task.id,
-      payload: { text: streamed },
-    });
-    appendEvent(db, runId, "task.completed", {
-      agentKey: task.assigneeKey,
-      taskId: task.id,
-      payload: { title: task.title },
-    });
-    completed.push({ agentKey: task.assigneeKey, title: task.title });
+    insertAgentMessage(db, run.conversationId, runId, "macro", summary, thinking);
     if (context?.id) {
       await writeArtifact(db, {
         projectId: context.id,
         conversationId: run.conversationId,
         runId,
-        taskId: task.id,
-        agentKey: task.assigneeKey,
-        seq: index + 1,
-        purpose: plan.tasks[index].purpose,
-        contentMd: streamed,
+        taskId: null,
+        agentKey: "macro",
+        seq: 99,
+        purpose: "汇总",
+        contentMd: summary,
       });
+    }
+    await persistRunArtifacts(db, runId, context?.id ?? null);
+    setRunStatus(db, runId, "cancelled");
+    appendEvent(db, runId, "run.cancelled", { payload: { summary, thinking } });
+    db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
+      nowIso(),
+      run.conversationId,
+    );
+    scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
+  };
+
+  const finishFailed = async (
+    task: RunTask,
+    errorCode: string,
+    errorClass: string,
+  ): Promise<void> => {
+    // 失败后不再领取新任务；未开始的 todo（含下游依赖）全部跳过。
+    skipRemaining(db, run, tasks, 0, "上游任务失败");
+    const { summary, thinking } = await generateSummary(
+      db,
+      runId,
+      input,
+      completed,
+      { agentKey: task.assigneeKey, title: task.title },
+      false,
+      options.llmStreamer,
+      contextBundle.renderedText,
+    );
+    insertAgentMessage(db, run.conversationId, runId, "macro", summary, thinking);
+    if (context?.id) {
+      await writeArtifact(db, {
+        projectId: context.id,
+        conversationId: run.conversationId,
+        runId,
+        taskId: null,
+        agentKey: "macro",
+        seq: 99,
+        purpose: "汇总",
+        contentMd: summary,
+      });
+    }
+    await persistRunArtifacts(db, runId, context?.id ?? null);
+    setRunStatus(db, runId, "failed", errorCode);
+    appendEvent(db, runId, "run.failed", {
+      payload: {
+        summary,
+        thinking,
+        failed_agent: task.assigneeKey,
+        failed_task_id: task.id,
+        error_code: errorCode,
+        error_class: errorClass,
+      },
+    });
+    db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
+      nowIso(),
+      run.conversationId,
+    );
+    scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
+  };
+
+  const dependentsOf = (taskId: string): RunTask[] =>
+    tasks.filter((candidate) => candidate.dependsOn.includes(taskId));
+
+  const sendHandoffs = (
+    task: RunTask,
+    output: string,
+    artifact: { id: string; relativePath: string } | null,
+  ): void => {
+    const correlationBase = taskCorrelationId(runId, task.id);
+    for (const dependent of dependentsOf(task.id)) {
+      const { message, created } = sendAgentMessage(db, {
+        runId,
+        fromAgent: task.assigneeKey,
+        toAgent: dependent.assigneeKey,
+        fromTaskId: task.id,
+        toTaskId: dependent.id,
+        kind: "handoff",
+        correlationId: `${correlationBase}->${dependent.id}`,
+        payload: {
+          fromTaskId: task.id,
+          title: task.title,
+          agentKey: task.assigneeKey,
+          excerpt: output.slice(0, 600),
+          outputDigest: digestText(output),
+          artifact,
+        },
+      });
+      if (created) {
+        appendEvent(db, runId, "message.handoff", {
+          agentKey: task.assigneeKey,
+          taskId: task.id,
+          correlationId: correlationBase,
+          payload: {
+            messageId: message.id,
+            fromTaskId: task.id,
+            toTaskId: dependent.id,
+            toAgent: dependent.assigneeKey,
+          },
+        });
+      }
+    }
+  };
+
+  type TaskOutcome = {
+    task: RunTask;
+    status: "done" | "failed" | "cancelled" | "yield";
+    errorCode?: string;
+    errorClass?: string;
+  };
+
+  const executeTask = async (task: RunTask, index: number): Promise<TaskOutcome> =>
+    globalPool.run(async () => {
+      const correlationId = taskCorrelationId(runId, task.id);
+      if (getRun(db, runId)?.cancelRequested) return { task, status: "cancelled" };
+
+      if (failAgent === task.assigneeKey) {
+        const injected = demoInjectedFailure();
+        const attempt = claimTaskAttempt(db, { runId, taskId: task.id, workerId });
+        if (attempt) {
+          beginTaskAttempt(db, attempt.id);
+          appendEvent(db, runId, "agent.started", {
+            agentKey: task.assigneeKey,
+            taskId: task.id,
+            attemptId: attempt.id,
+            correlationId,
+            payload: { title: task.title, attemptNo: attempt.attemptNo },
+          });
+          failTaskAttempt(db, {
+            attemptId: attempt.id,
+            fencingToken: attempt.fencingToken,
+            errorClass: injected.errorClass,
+            errorCode: injected.code,
+            errorMessage: injected.message,
+          });
+        } else {
+          db.prepare(
+            "UPDATE task SET status = 'failed', error_class = ?, error_message = ?, version = version + 1 WHERE id = ?",
+          ).run(injected.errorClass, injected.message, task.id);
+        }
+        const deadLettered = deadLetterMessagesForTask(db, task.id, injected.message);
+        appendEvent(db, runId, "task.failed", {
+          agentKey: task.assigneeKey,
+          taskId: task.id,
+          correlationId,
+          payload: { code: injected.code, message: injected.message, error_class: injected.errorClass },
+        });
+        if (deadLettered > 0) {
+          appendEvent(db, runId, "message.dead_letter", {
+            taskId: task.id,
+            correlationId,
+            payload: { count: deadLettered, reason: injected.message },
+          });
+        }
+        return {
+          task,
+          status: "failed",
+          errorCode: injected.code,
+          errorClass: injected.errorClass,
+        };
+      }
+
+      while (true) {
+        if (getRun(db, runId)?.cancelRequested) return { task, status: "cancelled" };
+
+        const attempt = claimTaskAttempt(db, { runId, taskId: task.id, workerId });
+        if (!attempt) {
+          const fresh = listRunTasks(db, runId).find((item) => item.id === task.id);
+          if (fresh?.status === "done") return { task, status: "done" };
+          // 已被其他 Worker 领取或任务不可领取：让出，不覆盖现场。
+          return { task, status: "yield" };
+        }
+
+        const started = beginTaskAttempt(db, attempt.id) ?? attempt;
+        appendEvent(db, runId, "agent.started", {
+          agentKey: task.assigneeKey,
+          taskId: task.id,
+          attemptId: started.id,
+          correlationId,
+          payload: { title: task.title, attemptNo: started.attemptNo },
+        });
+
+        // 持久化 mailbox：本次 Attempt 幂等消费上游 handoff，作为 Worker 输入。
+        const consumed = consumeMessagesForTask(db, {
+          taskId: task.id,
+          consumerId: started.id,
+        });
+        const firstDeliveries = consumed.filter((item) => item.firstDelivery);
+        if (firstDeliveries.length > 0) {
+          appendEvent(db, runId, "message.consumed", {
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: {
+              count: firstDeliveries.length,
+              messageIds: firstDeliveries.map((item) => item.message.id),
+            },
+          });
+        }
+        const handoffText = renderHandoffText(consumed.map((item) => item.message));
+        const referenceText = [contextBundle.renderedText, handoffText]
+          .filter((part) => part.trim())
+          .join("\n\n");
+
+        const heartbeat = setInterval(() => {
+          try {
+            heartbeatTaskAttempt(db, {
+              attemptId: started.id,
+              fencingToken: started.fencingToken,
+            });
+          } catch {
+            // 心跳失败不代表业务失败：恢复扫描会按租约接管。
+          }
+        }, DEFAULT_HEARTBEAT_MS);
+
+        let reply: CollectedReply | null = null;
+        let thrown: unknown = null;
+        try {
+          reply = await collectReply(
+            db,
+            runId,
+            task.assigneeKey,
+            task.id,
+            (hooks, config) =>
+              generateWorkerOutput(
+                {
+                  agent: task.assigneeKey,
+                  goal: input,
+                  project: context,
+                  referenceText,
+                },
+                hooks,
+                options.llmStreamer,
+                config,
+              ),
+            delay,
+            true,
+            { attemptId: started.id, correlationId },
+          );
+        } catch (error) {
+          thrown = error;
+        } finally {
+          clearInterval(heartbeat);
+        }
+
+        if (getRun(db, runId)?.cancelRequested || reply?.cancelled) {
+          cancelTaskAttempt(db, {
+            attemptId: started.id,
+            fencingToken: started.fencingToken,
+            reason: "用户已停止",
+          });
+          appendEvent(db, runId, "task.skipped", {
+            agentKey: task.assigneeKey,
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: { reason: "用户已停止" },
+          });
+          return { task, status: "cancelled" };
+        }
+
+        if (reply && !reply.error) {
+          // 幂等副作用边界：artifact 路径唯一 + 原子写；写入前确认租约仍有效。
+          const leaseHeld = heartbeatTaskAttempt(db, {
+            attemptId: started.id,
+            fencingToken: started.fencingToken,
+          });
+          if (!leaseHeld) {
+            appendEvent(db, runId, "attempt.fenced", {
+              taskId: task.id,
+              attemptId: started.id,
+              correlationId,
+              payload: { reason: "lease_expired" },
+            });
+            return { task, status: "yield" };
+          }
+          let artifact: { id: string; relativePath: string } | null = null;
+          if (context?.id) {
+            const effect = beginSideEffect(db, {
+              runId,
+              taskId: task.id,
+              attemptId: started.id,
+              kind: "artifact_write",
+              idempotencyKey: `${correlationId}:artifact:${task.purpose ?? task.title}`,
+              target: task.purpose ?? task.title,
+              detail: { contentHash: digestText(reply.text) },
+            });
+            const written = await writeArtifact(db, {
+              projectId: context.id,
+              conversationId: run.conversationId,
+              runId,
+              taskId: task.id,
+              agentKey: task.assigneeKey,
+              seq: index + 1,
+              purpose: task.purpose ?? task.title,
+              contentMd: reply.text,
+              attemptId: started.id,
+              correlationId,
+            });
+            artifact = { id: written.id, relativePath: written.relativePath };
+            finishSideEffect(db, {
+              id: effect.id,
+              status: "succeeded",
+              detail: { contentHash: digestText(reply.text) },
+            });
+          }
+          const completedAtomically = completeTaskAttempt(db, {
+            attemptId: started.id,
+            fencingToken: started.fencingToken,
+            outputMd: reply.text,
+            purpose: task.purpose,
+          });
+          if (!completedAtomically) {
+            appendEvent(db, runId, "attempt.fenced", {
+              taskId: task.id,
+              attemptId: started.id,
+              correlationId,
+              payload: { reason: "lease_expired" },
+            });
+            return { task, status: "yield" };
+          }
+          insertAgentMessage(
+            db,
+            run.conversationId,
+            runId,
+            task.assigneeKey,
+            reply.text,
+            reply.thinking,
+          );
+          appendEvent(db, runId, "agent.message", {
+            agentKey: task.assigneeKey,
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: { text: reply.text, thinking: reply.thinking },
+          });
+          appendEvent(db, runId, "task.completed", {
+            agentKey: task.assigneeKey,
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: { title: task.title, attemptNo: started.attemptNo },
+          });
+
+          // 任务成功：确认收到的消息，并向所有直接下游投递显式 handoff。
+          const acknowledged = acknowledgeMessagesForTask(db, task.id);
+          if (acknowledged > 0) {
+            appendEvent(db, runId, "message.acknowledged", {
+              taskId: task.id,
+              attemptId: started.id,
+              correlationId,
+              payload: { count: acknowledged },
+            });
+          }
+          sendHandoffs(task, reply.text, artifact);
+
+          completed.push({
+            agentKey: task.assigneeKey,
+            title: task.title,
+            output: reply.text,
+          });
+          completedThisExecution += 1;
+          if (
+            options.interruptAfterTask &&
+            completedThisExecution >= options.interruptAfterTask
+          ) {
+            throw new Error("simulated process exit after task boundary");
+          }
+          return { task, status: "done" };
+        }
+
+        const classified = reply?.error
+          ? classifyErrorMessage(reply.error)
+          : classifyError(thrown);
+        if (shouldRetry(retryPolicy, classified, started.attemptNo)) {
+          releaseTaskAttemptForRetry(db, {
+            attemptId: started.id,
+            fencingToken: started.fencingToken,
+            errorClass: classified.errorClass,
+            errorCode: classified.code,
+            errorMessage: classified.message,
+          });
+          const waitMs = retryDelayMs(retryPolicy, started.attemptNo);
+          appendEvent(db, runId, "attempt.failed", {
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: {
+              attemptNo: started.attemptNo,
+              error_class: classified.errorClass,
+              error_code: classified.code,
+              message: classified.message,
+              retrying: true,
+              nextDelayMs: waitMs,
+            },
+          });
+          if (waitMs > 0) await sleep(waitMs);
+          continue;
+        }
+
+        failTaskAttempt(db, {
+          attemptId: started.id,
+          fencingToken: started.fencingToken,
+          errorClass: classified.errorClass,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
+        const deadLettered = deadLetterMessagesForTask(db, task.id, classified.message);
+        appendEvent(db, runId, "task.failed", {
+          agentKey: task.assigneeKey,
+          taskId: task.id,
+          attemptId: started.id,
+          correlationId,
+          payload: {
+            code: classified.code,
+            message: classified.message,
+            error_class: classified.errorClass,
+            attemptNo: started.attemptNo,
+          },
+        });
+        if (deadLettered > 0) {
+          appendEvent(db, runId, "message.dead_letter", {
+            taskId: task.id,
+            attemptId: started.id,
+            correlationId,
+            payload: { count: deadLettered, reason: classified.message },
+          });
+        }
+        return {
+          task,
+          status: "failed",
+          errorCode: classified.code,
+          errorClass: classified.errorClass,
+        };
+      }
+    });
+
+  // 恢复时遇到上次已失败的任务：补齐终态与汇总，不重新执行。
+  const previousFailure = tasks.find((task) => task.status === "failed");
+  if (previousFailure) {
+    const errorClass = previousFailure.errorClass ?? "permanent";
+    appendEvent(db, runId, "task.failed", {
+      agentKey: previousFailure.assigneeKey,
+      taskId: previousFailure.id,
+      correlationId: taskCorrelationId(runId, previousFailure.id),
+      payload: {
+        code: "previous_failure",
+        message: previousFailure.errorMessage ?? "任务在恢复前已失败",
+        error_class: errorClass,
+        resumed: true,
+      },
+    });
+    await finishFailed(previousFailure, "previous_failure", errorClass);
+    return getRun(db, runId)!;
+  }
+
+  // DAG 调度：只调度依赖全部成功的 ready 任务，受 Run / Agent 并发上限约束。
+  const state = new Map<string, TaskStatus>(
+    tasks.map((task) => [task.id, task.status]),
+  );
+  const inFlight = new Map<string, Promise<TaskOutcome>>();
+  const agentActive = new Map<string, number>();
+  const failureRef: {
+    value: { task: RunTask; errorCode: string; errorClass: string } | null;
+  } = { value: null };
+  let cancelled = false;
+
+  const dependenciesDone = (task: RunTask): boolean =>
+    task.dependsOn.every((dependency) => state.get(dependency) === "done");
+
+  const nextReadyTask = (): RunTask | undefined =>
+    tasks.find(
+      (task) =>
+        state.get(task.id) === "todo" &&
+        dependenciesDone(task) &&
+        !inFlight.has(task.id) &&
+        (agentActive.get(task.assigneeKey) ?? 0) < concurrency.perAgent,
+    );
+
+  const startTask = (task: RunTask): void => {
+    agentActive.set(task.assigneeKey, (agentActive.get(task.assigneeKey) ?? 0) + 1);
+    const promise = executeTask(task, tasks.indexOf(task))
+      .then((outcome) => {
+        if (outcome.status === "done") state.set(task.id, "done");
+        else if (outcome.status === "cancelled") state.set(task.id, "skipped");
+        else if (outcome.status === "failed") {
+          state.set(task.id, "failed");
+          if (!failureRef.value) {
+            failureRef.value = {
+              task,
+              errorCode: outcome.errorCode ?? "task_failed",
+              errorClass: outcome.errorClass ?? "permanent",
+            };
+          }
+        }
+        return outcome;
+      })
+      .finally(() => {
+        inFlight.delete(task.id);
+        const active = (agentActive.get(task.assigneeKey) ?? 1) - 1;
+        if (active <= 0) agentActive.delete(task.assigneeKey);
+        else agentActive.set(task.assigneeKey, active);
+      });
+    inFlight.set(task.id, promise);
+  };
+
+  while (true) {
+    if (getRun(db, runId)?.cancelRequested) cancelled = true;
+    if (!cancelled && !failureRef.value) {
+      while (inFlight.size < concurrency.perRun) {
+        const task = nextReadyTask();
+        if (!task) break;
+        startTask(task);
+      }
+    }
+    if (inFlight.size === 0) break;
+    try {
+      await Promise.race(inFlight.values());
+    } catch (error) {
+      await Promise.allSettled(inFlight.values());
+      throw error;
     }
   }
 
+  if (cancelled || getRun(db, runId)?.cancelRequested) {
+    await finishCancelled();
+    return getRun(db, runId)!;
+  }
+
+  if (failureRef.value) {
+    await finishFailed(
+      failureRef.value.task,
+      failureRef.value.errorCode,
+      failureRef.value.errorClass,
+    );
+    return getRun(db, runId)!;
+  }
+
+  const stuck = tasks.find(
+    (task) => !["done", "skipped"].includes(state.get(task.id) ?? "done"),
+  );
+  if (stuck) {
+    await finishFailed(stuck, "dag_deadlock", "permanent");
+    return getRun(db, runId)!;
+  }
+
   appendEvent(db, runId, "run.summarizing", { agentKey: "macro" });
-  const summary = generateMacroSummary(input, completed, null, false);
-  insertAgentMessage(db, run.conversationId, runId, "macro", summary);
-  appendEvent(db, runId, "agent.message", { agentKey: "macro", payload: { text: summary } });
+  const { summary, thinking } = await generateSummary(
+    db,
+    runId,
+    input,
+    completed,
+    null,
+    false,
+    options.llmStreamer,
+    contextBundle.renderedText,
+  );
+  insertAgentMessage(db, run.conversationId, runId, "macro", summary, thinking);
+  appendEvent(db, runId, "agent.message", {
+    agentKey: "macro",
+    payload: { text: summary, thinking },
+  });
   if (context?.id) {
     await writeArtifact(db, {
       projectId: context.id,
@@ -620,10 +1650,11 @@ export async function executeRun(
   }
   await persistRunArtifacts(db, runId, context?.id ?? null);
   setRunStatus(db, runId, "done");
-  appendEvent(db, runId, "run.completed", { payload: { summary } });
+  appendEvent(db, runId, "run.completed", { payload: { summary, thinking } });
   db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
     nowIso(),
     run.conversationId,
   );
+  scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
   return getRun(db, runId)!;
 }

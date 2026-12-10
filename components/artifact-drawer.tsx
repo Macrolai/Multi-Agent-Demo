@@ -109,7 +109,7 @@ export function ArtifactDrawer({ project, open, onClose }: ArtifactDrawerProps) 
   }
 
   return createPortal(
-    <div className="fixed inset-0 z-[60] flex justify-end bg-[rgba(12,12,12,.24)]">
+    <div className="fixed inset-0 z-[60] flex animate-fade justify-end bg-[rgba(12,12,12,.24)] backdrop-blur-[1px]">
       <button
         type="button"
         aria-label="关闭产出抽屉"
@@ -120,7 +120,7 @@ export function ArtifactDrawer({ project, open, onClose }: ArtifactDrawerProps) 
         role="dialog"
         aria-modal="true"
         aria-label="产出"
-        className="relative flex h-dvh w-[480px] max-w-full flex-col bg-surface-elevated shadow-pop animate-enter"
+        className="relative flex h-dvh w-[480px] max-w-full animate-slide-right flex-col bg-surface-elevated shadow-float"
       >
         <header className="flex h-14 shrink-0 items-center justify-between border-b-[.5px] border-line-subtle px-6">
           <div className="min-w-0">

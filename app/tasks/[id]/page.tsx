@@ -7,6 +7,7 @@ import { MessageList } from "@/components/message-list";
 import { RunLive } from "@/components/run-live";
 import { RunRetryBar } from "@/components/run-retry-bar";
 import { ArtifactFailureBar } from "@/components/artifact-failure-bar";
+import { ContextAudit } from "@/components/context-audit";
 import {
   getConversation,
   listConversations,
@@ -16,9 +17,11 @@ import { getDb } from "@/lib/db";
 import { folderStatusLabel } from "@/lib/folder-status";
 import { getProject, verifyProject } from "@/lib/projects";
 import { getLatestRunForConversation } from "@/lib/runs";
+import { getRunContextView } from "@/lib/context";
 import { listConversationArtifacts } from "@/lib/artifacts";
 import {
   listMessageAttachments,
+  listMessageContextMessageRefs,
   listMessageContextRefs,
 } from "@/lib/attachments";
 
@@ -55,12 +58,16 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
   const messageIds = visibleItems.map((message) => message.id);
   const messageAttachments = listMessageAttachments(db, messageIds);
   const messageRefs = listMessageContextRefs(db, messageIds);
+  const messageMessageRefs = listMessageContextMessageRefs(db, messageIds);
   const visiblePage = {
     ...page,
     items: visibleItems.map((message) => ({
       ...message,
       attachments: messageAttachments.get(message.id) ?? [],
-      contextRefs: messageRefs.get(message.id) ?? [],
+      contextRefs: [
+        ...(messageRefs.get(message.id) ?? []),
+        ...(messageMessageRefs.get(message.id) ?? []),
+      ],
     })),
   };
 
@@ -70,6 +77,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
     : usable
       ? undefined
       : `${project ? folderStatusLabel(project.folderStatus) : "项目文件夹不可用"}，恢复后才能发送`;
+  const contextView = latestRun ? getRunContextView(db, latestRun.id) : null;
 
   return (
     <>
@@ -79,6 +87,13 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
         currentId={conversation.id}
       />
       {project && !usable ? <FolderBanner project={project} /> : null}
+      {latestRun ? (
+        <div className="shrink-0 border-b-[.5px] border-line-subtle bg-surface-base px-4 md:px-6">
+          <div className="mx-auto w-full max-w-[740px]">
+            <ContextAudit context={contextView} runStatus={latestRun.status} />
+          </div>
+        </div>
+      ) : null}
 
       {visiblePage.items.length === 0 && !active ? (
         <div className="min-h-0 flex-1 overflow-y-auto">

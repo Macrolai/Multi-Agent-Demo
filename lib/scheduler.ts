@@ -1,4 +1,5 @@
 import type { DB } from "@/lib/db";
+import { sweepOrchestration } from "@/lib/recovery";
 import { dueSchedules, runSchedule } from "@/lib/schedules";
 
 const GLOBAL_KEY = "__atomsSchedulerStarted";
@@ -15,6 +16,12 @@ export async function tickScheduler(db: DB): Promise<void> {
       } catch (error) {
         console.error("schedule execution failed", schedule.id, error);
       }
+    }
+    // 阶段 2：回收过期租约并恢复无人接管的 Run。
+    try {
+      await sweepOrchestration(db);
+    } catch (error) {
+      console.error("orchestration sweep failed", error);
     }
   } finally {
     running = false;

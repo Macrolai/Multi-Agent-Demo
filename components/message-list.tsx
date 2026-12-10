@@ -5,6 +5,10 @@ import { AGENTS, type AgentKey } from "@/lib/agents";
 import { Markdown } from "@/components/markdown";
 import type { MessageSummary } from "@/lib/conversations";
 import { ArtifactStatusLine, type ArtifactSummary } from "@/components/artifact-status-line";
+import { showToast } from "@/components/toast";
+import { copyText } from "@/lib/clipboard";
+import { quoteExcerpt } from "@/lib/quote";
+import type { ReplyTargetSummary } from "@/lib/conversations";
 
 export interface MessagePage {
   items: MessageSummary[];
@@ -17,6 +21,92 @@ function roleOf(message: MessageSummary) {
   return AGENTS[key] ?? AGENTS.macro;
 }
 
+function replySenderName(replyTo: ReplyTargetSummary): string {
+  if (replyTo.senderType === "user") return "你";
+  const key = (replyTo.senderKey ?? "macro") as AgentKey;
+  return AGENTS[key]?.name ?? "Macro";
+}
+
+function QuoteBlock({ replyTo }: { replyTo: ReplyTargetSummary }) {
+  return (
+    <div
+      className="mb-2 rounded-r-s border-l-2 border-brand-tint30 bg-surface-secondary px-2 py-1 text-caption text-ink-secondary"
+      title={replyTo.contentMd}
+    >
+      <span className="font-medium text-ink-primary">
+        引用 {replySenderName(replyTo)}
+      </span>
+      <span className="ml-1">{quoteExcerpt(replyTo.contentMd)}</span>
+    </div>
+  );
+}
+
+function MessageActions({ message }: { message: MessageSummary }) {
+  async function copy() {
+    const ok = await copyText(message.contentMd);
+    showToast(ok ? "已复制消息" : "复制失败，请手动选择文本");
+  }
+
+  function quote() {
+    window.dispatchEvent(
+      new CustomEvent("atoms:quote-message", {
+        detail: {
+          id: message.id,
+          conversationId: message.conversationId,
+          senderType: message.senderType,
+          senderKey: message.senderKey,
+          contentMd: message.contentMd,
+          createdAt: message.createdAt,
+        },
+      }),
+    );
+  }
+
+  function addToContext() {
+    window.dispatchEvent(
+      new CustomEvent("atoms:context-message", {
+        detail: {
+          id: message.id,
+          conversationId: message.conversationId,
+          senderType: message.senderType,
+          senderKey: message.senderKey,
+          contentMd: message.contentMd,
+          createdAt: message.createdAt,
+        },
+      }),
+    );
+  }
+
+  return (
+    <div className="mt-1 flex items-center gap-1 opacity-100 transition-opacity duration-120 md:opacity-0 md:group-hover/message:opacity-100 md:group-focus-within/message:opacity-100">
+      <button
+        type="button"
+        aria-label="引用回复"
+        onClick={quote}
+        className="press h-6 rounded-m px-1.5 text-caption text-ink-tertiary transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+      >
+        引用
+      </button>
+      <button
+        type="button"
+        aria-label="加入上下文"
+        onClick={addToContext}
+        className="press h-6 rounded-m px-1.5 text-caption text-ink-tertiary transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+      >
+        上下文
+      </button>
+      <button
+        type="button"
+        aria-label="复制消息"
+        onClick={() => void copy()}
+        className="press h-6 rounded-m px-1.5 text-caption text-ink-tertiary transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+      >
+        复制
+      </button>
+    </div>
+  );
+}
+
 function MessageRow({
   message,
   artifact,
@@ -26,11 +116,12 @@ function MessageRow({
 }) {
   if (message.senderType === "user") {
     return (
-      <div className="flex justify-end animate-message">
+      <div className="group/message flex flex-col items-end animate-message">
         <div
-          className="max-w-[88%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] bg-surface-tertiary px-3.5 py-2.5 text-body text-ink-primary md:max-w-[72%]"
+          className="max-w-[88%] whitespace-pre-wrap rounded-[16px_16px_4px_16px] bg-gradient-to-br from-[#f6f6f3] to-[#eeeee9] px-3.5 py-2.5 text-body text-ink-primary shadow-card ring-1 ring-line-subtle md:max-w-[72%]"
           title={new Date(message.createdAt).toLocaleString("zh-CN")}
         >
+          {message.replyTo ? <QuoteBlock replyTo={message.replyTo} /> : null}
           {message.contentMd}
           {message.attachments?.length || message.contextRefs?.length ? (
             <span className="mt-2 flex flex-wrap gap-1.5">
@@ -55,6 +146,7 @@ function MessageRow({
             </span>
           ) : null}
         </div>
+        <MessageActions message={message} />
       </div>
     );
   }
@@ -67,11 +159,11 @@ function MessageRow({
 
   const role = roleOf(message);
   return (
-    <div className="flex gap-2.5 animate-message">
+    <div className="group/message flex gap-2.5 animate-message">
       <span
         aria-hidden
-        className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white"
-        style={{ backgroundColor: role.color }}
+        className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px] font-semibold text-white shadow-card ring-2 ring-surface-base"
+        style={{ background: `linear-gradient(145deg, ${role.color}, ${role.color}cc)` }}
       >
         {role.name.slice(0, 1)}
       </span>
@@ -83,10 +175,22 @@ function MessageRow({
           {role.name}
           <span className="ml-2 font-normal text-caption text-ink-secondary">{role.purpose}</span>
         </p>
-        <div className="mt-1 rounded-l border-[.5px] border-line-subtle bg-surface-elevated px-3 py-3 shadow-card md:px-3.5">
+        <div className="surface-card mt-1 rounded-l border-[.5px] border-line-subtle px-3 py-3 shadow-card transition-shadow duration-200 ease-out-quint hover:shadow-pop md:px-3.5">
+          {message.thinkingMd ? (
+            <details className="mb-2 rounded-r-s bg-surface-secondary px-2.5 py-1.5">
+              <summary className="cursor-pointer select-none text-caption text-ink-secondary">
+                思考过程
+              </summary>
+              <div className="mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-5 text-ink-secondary">
+                {message.thinkingMd}
+              </div>
+            </details>
+          ) : null}
+          {message.replyTo ? <QuoteBlock replyTo={message.replyTo} /> : null}
           <Markdown text={message.contentMd} />
           {artifact ? <ArtifactStatusLine artifact={artifact} /> : null}
         </div>
+        <MessageActions message={message} />
       </div>
     </div>
   );
@@ -221,7 +325,7 @@ export function MessageList({
                   type="button"
                   onClick={() => void loadOlder()}
                   disabled={loadingOlder}
-                  className="rounded-full bg-surface-secondary px-3 py-1 text-caption text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+                  className="press rounded-full bg-surface-secondary px-3 py-1 text-caption text-ink-secondary shadow-card ring-1 ring-line-subtle hover:bg-hover hover:text-ink-primary disabled:opacity-60"
                 >
                   {loadingOlder ? "加载中…" : `查看更早的 ${totalBefore} 条`}
                 </button>
@@ -247,7 +351,7 @@ export function MessageList({
         <button
           type="button"
           onClick={scrollToBottom}
-          className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full bg-brand px-3 py-1.5 text-caption font-medium text-white shadow-pop"
+          className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 animate-pop rounded-full bg-brand px-3 py-1.5 text-caption font-medium text-white shadow-brand"
         >
           有新消息 ↓
         </button>

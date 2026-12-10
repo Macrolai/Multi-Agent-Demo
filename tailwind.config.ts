@@ -78,14 +78,20 @@ const config: Config = {
         rim: "0 0 0 .5px rgba(12,12,12,.12)",
         card: "0 1px 2px rgba(21,21,21,.05), 0 2px 4px -2px rgba(12,12,12,.04)",
         pop: "0 4px 12px -2px rgba(12,12,12,.10), 0 2px 4px -2px rgba(12,12,12,.06)",
-        composer: "inset 0 .5px 0 rgba(255,255,255,.9), 0 .5px 0 rgba(12,12,12,.08), 0 1px 2px -1px rgba(12,12,12,.04)",
+        float:
+          "0 16px 40px -20px rgba(12,12,12,.28), 0 4px 12px -6px rgba(12,12,12,.10)",
+        composer:
+          "inset 0 .5px 0 rgba(255,255,255,.9), 0 .5px 0 rgba(12,12,12,.08), 0 1px 2px -1px rgba(12,12,12,.04)",
         selected: "inset 0 0 0 .5px #425ce1, 0 2px 2px -1px rgba(61,99,255,.08)",
         focus: "0 0 0 2px rgba(61,99,255,.30)",
+        brand: "0 6px 16px -8px rgba(66,103,255,.55)",
       },
       transitionTimingFunction: {
         sidebar: "cubic-bezier(.01,.99,.49,1.01)",
         "sidebar-close": "cubic-bezier(.08,.57,.02,1)",
         drawer: "cubic-bezier(.2,.8,.2,1)",
+        "out-quint": "cubic-bezier(.22,1,.36,1)",
+        spring: "cubic-bezier(.34,1.4,.64,1)",
       },
       transitionDuration: {
         120: "120ms",
@@ -93,6 +99,9 @@ const config: Config = {
         160: "160ms",
         180: "180ms",
         200: "200ms",
+        240: "240ms",
+        280: "280ms",
+        320: "320ms",
       },
     },
   },

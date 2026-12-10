@@ -37,6 +37,9 @@ import { getDb, resetDbForTests } from "@/lib/db";
 import { executeRun } from "@/lib/runs";
 import { GET as getRunRoute } from "@/app/api/runs/[id]/route";
 import { GET as eventsRoute } from "@/app/api/runs/[id]/events/route";
+import { GET as runContextRoute } from "@/app/api/runs/[id]/context/route";
+import { GET as messageContextRoute } from "@/app/api/messages/[id]/context/route";
+import { POST as previewContextRoute } from "@/app/api/context/preview/route";
 import { POST as stopRoute } from "@/app/api/runs/[id]/stop/route";
 import { POST as retryRoute } from "@/app/api/runs/[id]/retry/route";
 import { GET as listArtifactsRoute } from "@/app/api/projects/[id]/artifacts/route";
@@ -167,6 +170,51 @@ describe("conversations API", () => {
       new Request("http://localhost/api/conversations?limit=20"),
     );
     expect((await recent.json()).data[0].id).toBe(conversation.id);
+  });
+
+  it("persists quote replies through the messages API", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    const first = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "原始消息",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const firstPayload = await first.json();
+
+    const reply = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "引用回复",
+        reply_to_message_id: firstPayload.data.message_id,
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(reply.status).toBe(201);
+
+    const listed = await listMessagesRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}/messages?limit=10`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const items = (await listed.json()).data.items;
+    expect(items.at(-1).replyToMessageId).toBe(firstPayload.data.message_id);
+    expect(items.at(-1).replyTo.contentMd).toBe("原始消息");
+
+    const other = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const otherConversation = (await other.json()).data;
+    const cross = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${otherConversation.id}/messages`, "POST", {
+        content: "跨会话引用",
+        reply_to_message_id: firstPayload.data.message_id,
+      }),
+      { params: Promise.resolve({ id: otherConversation.id }) },
+    );
+    expect(cross.status).toBe(400);
+    expect((await cross.json()).error.code).toBe("reply_target_cross_conversation");
   });
 
   it("returns 404 for a missing conversation", async () => {
@@ -403,6 +451,22 @@ describe("runs API", () => {
     const donePayload = await done.json();
     expect(donePayload.data.status).toBe("done");
     expect(donePayload.data.tasks).toHaveLength(4);
+    expect(donePayload.data.context).toMatchObject({
+      version: 1,
+      budgetChars: 12_000,
+      usedChars: 0,
+      truncated: false,
+    });
+    expect(donePayload.data.context.sections).toEqual([]);
+    expect(donePayload.data.context.source).toBe("message_snapshot");
+    expect(typeof donePayload.data.context.text).toBe("string");
+
+    const contextResponse = await runContextRoute(
+      new Request(`http://localhost/api/runs/${runId}/context`),
+      { params: Promise.resolve({ id: runId }) },
+    );
+    expect(contextResponse.status).toBe(200);
+    expect((await contextResponse.json()).data.source).toBe("message_snapshot");
 
     const stream = await eventsRoute(
       new Request(`http://localhost/api/runs/${runId}/events?after_seq=0`),
@@ -437,6 +501,13 @@ describe("runs API", () => {
     const stoppedPayload = await stopped.json();
     expect(stoppedPayload.data.run.cancelRequested).toBe(true);
 
+    const originalDetail = await getRunRoute(
+      new Request(`http://localhost/api/runs/${runId}`),
+      { params: Promise.resolve({ id: runId }) },
+    );
+    const originalPayload = await originalDetail.json();
+    expect(originalPayload.data.triggerMessageId).toBeTruthy();
+
     const retried = await retryRoute(
       new Request(`http://localhost/api/runs/${runId}/retry`, { method: "POST" }),
       { params: Promise.resolve({ id: runId }) },
@@ -446,6 +517,9 @@ describe("runs API", () => {
     expect(retriedPayload.data.run.id).not.toBe(runId);
     expect(retriedPayload.data.run.userInput).toBe(LONG_INPUT);
     expect(retriedPayload.data.run.status).toBe("queued");
+    expect(retriedPayload.data.run.triggerMessageId).toBe(
+      originalPayload.data.triggerMessageId,
+    );
   });
 
   it("paginates messages through the API", async () => {
@@ -715,5 +789,104 @@ describe("attachment limits API", () => {
     );
     expect(response.status).toBe(400);
     expect((await response.json()).error.code).toBe("too_many_files");
+  });
+});
+
+describe("context audit and preview API", () => {
+  it("returns send-time snapshots and live rebuilds for message audit", async () => {
+    const conversation = (
+      await (
+        await postConversation(jsonRequest("http://localhost/api/conversations", "POST", {}))
+      ).json()
+    ).data;
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "审计消息",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const messageId = (await sent.json()).data.message_id as string;
+
+    const snapshot = await messageContextRoute(
+      new Request(`http://localhost/api/messages/${messageId}/context`),
+      { params: Promise.resolve({ id: messageId }) },
+    );
+    const snapshotPayload = await snapshot.json();
+    expect(snapshotPayload.data.snapshot).toBe(true);
+    expect(snapshotPayload.data.context.source).toBe("send_snapshot");
+
+    getDb().prepare("DELETE FROM message_context_snapshot WHERE message_id = ?").run(messageId);
+    const live = await messageContextRoute(
+      new Request(`http://localhost/api/messages/${messageId}/context`),
+      { params: Promise.resolve({ id: messageId }) },
+    );
+    const livePayload = await live.json();
+    expect(livePayload.data.snapshot).toBe(false);
+    expect(livePayload.data.context.source).toBe("live");
+  });
+
+  it("previews draft context with a manual priority order", async () => {
+    const conversation = (
+      await (
+        await postConversation(jsonRequest("http://localhost/api/conversations", "POST", {}))
+      ).json()
+    ).data;
+    const first = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "被引用的消息",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const firstMessageId = (await first.json()).data.message_id as string;
+    const other = (
+      await (
+        await postConversation(jsonRequest("http://localhost/api/conversations", "POST", {}))
+      ).json()
+    ).data;
+    const otherMessage = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${other.id}/messages`, "POST", {
+        content: "引用会话内容 MESSAGE_REF_MARKER",
+      }),
+      { params: Promise.resolve({ id: other.id }) },
+    );
+    const otherMessageId = (await otherMessage.json()).data.message_id as string;
+
+    const preview = await previewContextRoute(
+      jsonRequest("http://localhost/api/context/preview", "POST", {
+        conversation_id: conversation.id,
+        context_ref_ids: [other.id],
+        context_ref_message_ids: [otherMessageId],
+        reply_to_message_id: firstMessageId,
+        context_priority: ["message_refs", "explicit_refs", "quote"],
+      }),
+    );
+    expect(preview.status).toBe(200);
+    const view = (await preview.json()).data;
+    expect(view.source).toBe("preview");
+    expect(view.sections.map((section: { kind: string }) => section.kind)).toEqual([
+      "message_refs",
+      "explicit_refs",
+      "quote",
+    ]);
+    expect(view.text).toContain("引用会话内容");
+    expect(view.text).toContain("消息引用");
+    expect(typeof view.usedChars).toBe("number");
+
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "带消息引用的发送",
+        context_ref_message_ids: [otherMessageId],
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const sentMessageId = (await sent.json()).data.message_id as string;
+    const sentAudit = await messageContextRoute(
+      new Request(`http://localhost/api/messages/${sentMessageId}/context`),
+      { params: Promise.resolve({ id: sentMessageId }) },
+    );
+    const sentView = (await sentAudit.json()).data.context;
+    expect(sentView.sections.some((section: { kind: string }) => section.kind === "message_refs")).toBe(
+      true,
+    );
   });
 });

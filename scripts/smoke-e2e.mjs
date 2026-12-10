@@ -20,8 +20,31 @@ function check(label, condition, detail = "") {
   }
 }
 
-async function json(url, options) {
-  const response = await fetch(`${base}${url}`, options);
+async function login() {
+  const response = await fetch(`${base}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      username: process.env.ATOMS_LOGIN_USERNAME ?? "atoms",
+      password: process.env.ATOMS_LOGIN_PASSWORD ?? "atoms",
+    }),
+  });
+  const raw = response.headers.getSetCookie?.()[0] ?? response.headers.get("set-cookie");
+  const cookie = raw?.split(";")[0];
+  if (!response.ok || !cookie) {
+    console.error("FAIL: login (check ATOMS_LOGIN_USERNAME / ATOMS_LOGIN_PASSWORD)");
+    process.exit(1);
+  }
+  return cookie;
+}
+
+const cookie = await login();
+
+async function json(url, options = {}) {
+  const response = await fetch(`${base}${url}`, {
+    ...options,
+    headers: { ...(options.headers ?? {}), cookie },
+  });
   const payload = await response.json().catch(() => null);
   return { response, payload };
 }

@@ -15,6 +15,7 @@ function message(id: string, content: string, senderType: "user" | "agent" = "us
     senderType,
     senderKey: senderType === "agent" ? "mark" : null,
     contentMd: content,
+    thinkingMd: null,
     runId: null,
     createdAt: new Date(2026, 11, 9, 10, Number(id.replace(/\D/g, "")) || 0).toISOString(),
   };
@@ -105,5 +106,155 @@ describe("message list", () => {
     expect(screen.getByText("用户目标")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "需求说明" })).toBeInTheDocument();
     expect(screen.getByText("Mark")).toBeInTheDocument();
+  });
+
+  it("keeps an agent's thinking process expandable after refresh", () => {
+    render(
+      <MessageList
+        conversationId="conv_1"
+        initial={{
+          items: [
+            {
+              ...message("msg_2", "## 需求说明\n\n正文", "agent"),
+              thinkingMd: "先确认目标与验收标准，再收敛范围。",
+            },
+          ],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("思考过程")).toBeInTheDocument();
+    expect(screen.getByText("先确认目标与验收标准，再收敛范围。")).toBeInTheDocument();
+  });
+});
+
+describe("message quote and copy actions", () => {
+  it("renders the quoted message for a reply", () => {
+    render(
+      <MessageList
+        conversationId="conv_1"
+        initial={{
+          items: [
+            {
+              ...message("msg_2", "回复内容", "user"),
+              replyToMessageId: "msg_1",
+              replyTo: {
+                id: "msg_1",
+                senderType: "agent",
+                senderKey: "mark",
+                contentMd: "原始需求正文",
+                createdAt: "2026-12-09T10:00:00.000Z",
+              },
+            },
+          ],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("引用 Mark")).toBeInTheDocument();
+    expect(screen.getByText(/原始需求正文/)).toBeInTheDocument();
+  });
+
+  it("copies the complete message body", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const toasts: string[] = [];
+    function onToast(event: Event) {
+      toasts.push((event as CustomEvent<{ message: string }>).detail.message);
+    }
+    window.addEventListener("atoms:toast", onToast);
+    try {
+      render(
+        <MessageList
+          conversationId="conv_1"
+          initial={{
+            items: [message("msg_1", "## 需求说明\n\n完整正文", "agent")],
+            hasMore: false,
+            totalBefore: 0,
+          }}
+        />,
+      );
+
+      await userEvent.click(screen.getByRole("button", { name: "复制消息" }));
+      await waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith("## 需求说明\n\n完整正文"),
+      );
+      expect(toasts).toContain("已复制消息");
+    } finally {
+      window.removeEventListener("atoms:toast", onToast);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: original,
+      });
+    }
+  });
+
+  it("dispatches a quote event with traceable message fields", async () => {
+    const received: unknown[] = [];
+    function onQuote(event: Event) {
+      received.push((event as CustomEvent).detail);
+    }
+    window.addEventListener("atoms:quote-message", onQuote);
+    try {
+      render(
+        <MessageList
+          conversationId="conv_1"
+          initial={{
+            items: [message("msg_1", "## 需求说明\n\n完整正文", "agent")],
+            hasMore: false,
+            totalBefore: 0,
+          }}
+        />,
+      );
+      await userEvent.click(screen.getByRole("button", { name: "引用回复" }));
+      expect(received[0]).toMatchObject({
+        id: "msg_1",
+        conversationId: "conv_1",
+        senderType: "agent",
+        senderKey: "mark",
+        contentMd: "## 需求说明\n\n完整正文",
+      });
+    } finally {
+      window.removeEventListener("atoms:quote-message", onQuote);
+    }
+  });
+});
+
+describe("message context action", () => {
+  it("dispatches a message-level context event with the full body", async () => {
+    const received: unknown[] = [];
+    function onContext(event: Event) {
+      received.push((event as CustomEvent).detail);
+    }
+    window.addEventListener("atoms:context-message", onContext);
+    try {
+      render(
+        <MessageList
+          conversationId="conv_1"
+          initial={{
+            items: [message("msg_ctx", "被加入上下文的消息", "agent")],
+            hasMore: false,
+            totalBefore: 0,
+          }}
+        />,
+      );
+      await userEvent.click(screen.getByRole("button", { name: "加入上下文" }));
+      expect(received[0]).toMatchObject({
+        id: "msg_ctx",
+        conversationId: "conv_1",
+        senderKey: "mark",
+        contentMd: "被加入上下文的消息",
+      });
+    } finally {
+      window.removeEventListener("atoms:context-message", onContext);
+    }
   });
 });
