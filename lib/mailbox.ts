@@ -1,16 +1,29 @@
 import { randomUUID } from "node:crypto";
-import { AGENTS, type AgentKey } from "@/lib/agents";
+import { AGENTS, WORKER_ORDER, type AgentKey } from "@/lib/agents";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
+import { appendEvent } from "@/lib/run-events";
 
 /**
  * 阶段 2：持久化 mailbox。
  * - 任务依赖决定“何时可以执行”，mailbox 决定“执行时消费哪些输入”。
  * - 消费以 (message_id, consumer_id) 唯一，重复投递不会重复处理。
  * - 任务终态失败时，未消费完的消息进入 dead_letter。
+ *
+ * T3：handoff 必须满足显式契约（上游产物、下游验收条件、当前负责人、
+ * 失败接管人）；超过投递上限的消息进入死信，不静默丢失。
  */
 export type MessageKind = "handoff" | "request" | "response" | "event";
 export type MessageState = "pending" | "consumed" | "acknowledged" | "dead_letter";
+
+export const DEFAULT_MAILBOX_MAX_DELIVERIES = 5;
+
+export function mailboxMaxDeliveries(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const parsed = Number.parseInt(env.ATOMS_MAILBOX_MAX_DELIVERIES ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, 100) : DEFAULT_MAILBOX_MAX_DELIVERIES;
+}
 
 export interface AgentMessage {
   id: string;
@@ -39,6 +52,129 @@ export interface HandoffPayload {
   excerpt: string;
   outputDigest: string;
   artifact: { id: string; relativePath: string } | null;
+  /** T3：上游产物清单（落盘路径或声明产物），至少一项。 */
+  upstreamArtifacts: string[];
+  /** T3：下游当前负责人。 */
+  owner: string;
+  /** T3：下游验收条件。 */
+  acceptanceCriteria: string[];
+  /** T3：下游失败接管人。 */
+  failureTakeover: string;
+}
+
+export interface HandoffIssue {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export class HandoffContractError extends Error {
+  readonly code = "handoff_contract_invalid";
+  readonly issues: HandoffIssue[];
+
+  constructor(issues: HandoffIssue[]) {
+    super(issues[0]?.message ?? "Handoff 契约不完整");
+    this.name = "HandoffContractError";
+    this.issues = issues;
+  }
+
+  toJSON(): { error: string; message: string; issues: HandoffIssue[] } {
+    return { error: this.code, message: this.message, issues: this.issues };
+  }
+}
+
+function isWorkerKey(value: string): boolean {
+  return (WORKER_ORDER as string[]).includes(value);
+}
+
+function isTakeoverKey(value: string): boolean {
+  return value === "macro" || isWorkerKey(value);
+}
+
+/** 校验 handoff 契约；expectedOwner 用于确认消息目标与下游负责人一致。 */
+export function handoffContractIssues(
+  payload: unknown,
+  expectedOwner?: string | null,
+): HandoffIssue[] {
+  const issues: HandoffIssue[] = [];
+  const data = (payload ?? {}) as Partial<HandoffPayload>;
+  const requireString = (value: unknown, path: string) => {
+    if (typeof value !== "string" || !value.trim()) {
+      issues.push({ path, code: "missing_field", message: `handoff 缺少 ${path}` });
+    }
+  };
+  requireString(data.fromTaskId, "fromTaskId");
+  requireString(data.title, "title");
+  requireString(data.outputDigest, "outputDigest");
+  requireString(data.agentKey, "agentKey");
+  if (typeof data.agentKey === "string" && data.agentKey && !isWorkerKey(data.agentKey)) {
+    issues.push({ path: "agentKey", code: "unknown_agent", message: "handoff 上游 Agent 不合法" });
+  }
+
+  const artifactPath =
+    data.artifact && typeof data.artifact === "object"
+      ? String((data.artifact as { relativePath?: unknown }).relativePath ?? "")
+      : "";
+  const upstreamArtifacts = Array.isArray(data.upstreamArtifacts)
+    ? data.upstreamArtifacts.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  if (upstreamArtifacts.length === 0 && !artifactPath.trim()) {
+    issues.push({
+      path: "upstreamArtifacts",
+      code: "missing_upstream_artifacts",
+      message: "handoff 必须记录上游产物",
+    });
+  }
+
+  requireString(data.owner, "owner");
+  if (typeof data.owner === "string" && data.owner && !isWorkerKey(data.owner)) {
+    issues.push({ path: "owner", code: "unknown_owner", message: "handoff 下游负责人不合法" });
+  }
+  if (expectedOwner && typeof data.owner === "string" && data.owner !== expectedOwner) {
+    issues.push({
+      path: "owner",
+      code: "owner_mismatch",
+      message: `handoff 负责人 ${data.owner} 与目标 Agent ${expectedOwner} 不一致`,
+    });
+  }
+
+  const acceptance = Array.isArray(data.acceptanceCriteria)
+    ? data.acceptanceCriteria.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  if (acceptance.length === 0) {
+    issues.push({
+      path: "acceptanceCriteria",
+      code: "missing_acceptance_criteria",
+      message: "handoff 必须记录下游验收条件",
+    });
+  }
+
+  requireString(data.failureTakeover, "failureTakeover");
+  if (
+    typeof data.failureTakeover === "string" &&
+    data.failureTakeover &&
+    !isTakeoverKey(data.failureTakeover)
+  ) {
+    issues.push({
+      path: "failureTakeover",
+      code: "unknown_failure_takeover",
+      message: "handoff 失败接管人不合法",
+    });
+  }
+  return issues;
+}
+
+export function validateHandoffPayload(
+  payload: unknown,
+  expectedOwner?: string | null,
+): HandoffPayload {
+  const issues = handoffContractIssues(payload, expectedOwner);
+  if (issues.length > 0) throw new HandoffContractError(issues);
+  return payload as HandoffPayload;
 }
 
 interface MessageRow {
@@ -133,6 +269,10 @@ export function sendAgentMessage(
   db: DB,
   input: SendMessageInput,
 ): { message: AgentMessage; created: boolean } {
+  // T3：handoff 必须带完整契约，发送入口就拒绝不完整交接。
+  if (input.kind === "handoff") {
+    validateHandoffPayload(input.payload, input.toAgent ?? null);
+  }
   const send = db.transaction(() => {
     if (input.correlationId) {
       const existing = db
@@ -176,12 +316,14 @@ export interface ConsumedMessage {
 /**
  * 消费目标任务的可见消息。consumerId 使用 Attempt id：
  * 同一次尝试重复消费不会重复入账，新的重试尝试可以重新收到同样的输入。
+ * T3：契约不完整或超过投递上限的消息直接进入死信并记录事件。
  */
 export function consumeMessagesForTask(
   db: DB,
-  input: { taskId: string; consumerId: string; now?: Date },
+  input: { taskId: string; consumerId: string; now?: Date; maxDeliveries?: number },
 ): ConsumedMessage[] {
   const now = (input.now ?? new Date()).toISOString();
+  const maxDeliveries = input.maxDeliveries ?? mailboxMaxDeliveries();
   const consume = db.transaction(() => {
     const rows = db
       .prepare(
@@ -193,6 +335,39 @@ export function consumeMessagesForTask(
       .all(input.taskId, now) as MessageRow[];
     const consumed: ConsumedMessage[] = [];
     for (const row of rows) {
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = row.payload_json
+          ? (JSON.parse(row.payload_json) as Record<string, unknown>)
+          : {};
+      } catch {
+        payload = {};
+      }
+      if (row.kind === "handoff") {
+        const issues = handoffContractIssues(payload, row.to_agent);
+        if (issues.length > 0) {
+          deadLetterMessage(
+            db,
+            row,
+            `handoff 契约不完整：${issues[0].message}`,
+            now,
+            "handoff_contract_invalid",
+            { issues },
+          );
+          continue;
+        }
+      }
+      if (row.attempts >= maxDeliveries) {
+        deadLetterMessage(
+          db,
+          row,
+          `投递次数超过上限（${maxDeliveries}）`,
+          now,
+          "delivery_limit_exceeded",
+          { attempts: row.attempts, limit: maxDeliveries },
+        );
+        continue;
+      }
       const delivery = db
         .prepare(
           `INSERT OR IGNORE INTO agent_message_delivery (message_id, consumer_id, consumed_at)
@@ -214,6 +389,32 @@ export function consumeMessagesForTask(
     return consumed;
   });
   return consume.immediate();
+}
+
+function deadLetterMessage(
+  db: DB,
+  row: MessageRow,
+  reason: string,
+  at: string,
+  code: string,
+  detail: Record<string, unknown>,
+): void {
+  db.prepare(
+    `UPDATE agent_message
+     SET state = 'dead_letter', dead_lettered_at = ?, error_message = ?
+     WHERE id = ?`,
+  ).run(at, reason, row.id);
+  appendEvent(db, row.run_id, "message.dead_letter", {
+    taskId: row.to_task_id,
+    correlationId: row.correlation_id,
+    payload: {
+      messageId: row.id,
+      code,
+      reason,
+      attempts: row.attempts,
+      ...detail,
+    },
+  });
 }
 
 /** 任务成功：把所有已投递/待投递消息标记为已确认。 */
@@ -260,8 +461,17 @@ export function renderHandoffText(messages: AgentMessage[]): string {
         `- ${agentDisplayName(payload.agentKey ?? message.fromAgent)} 的「${payload.title ?? "上游任务"}」已完成`,
       ];
       if (payload.excerpt?.trim()) parts.push(`  摘要：${payload.excerpt.trim()}`);
-      if (payload.artifact?.relativePath) {
-        parts.push(`  产物：${payload.artifact.relativePath}`);
+      const artifacts = Array.from(
+        new Set(
+          [
+            ...(Array.isArray(payload.upstreamArtifacts) ? payload.upstreamArtifacts : []),
+            payload.artifact?.relativePath,
+          ].filter((item): item is string => Boolean(item)),
+        ),
+      );
+      if (artifacts.length > 0) parts.push(`  上游产物：${artifacts.join("、")}`);
+      if (Array.isArray(payload.acceptanceCriteria) && payload.acceptanceCriteria.length > 0) {
+        parts.push(`  验收条件：${payload.acceptanceCriteria.join("；")}`);
       }
       return parts.join("\n");
     })

@@ -31,8 +31,10 @@ function setup(db: ReturnType<typeof createDatabase>) {
   const insert = db.prepare(
     `INSERT INTO task
       (id, run_id, title, assignee_key, status, goal_md, instructions_md,
-       acceptance_md, depends_on, purpose, sort_order)
-     VALUES (?, ?, ?, 'mark', 'todo', '目标', '说明', '["完成"]', '[]', '需求', ?)`,
+       acceptance_md, depends_on, purpose, expected_artifacts,
+       failure_takeover_key, timeout_ms, sort_order)
+     VALUES (?, ?, ?, 'mark', 'todo', '目标', '说明', '["完成"]', '[]', '需求',
+             '["需求"]', 'macro', 600000, ?)`,
   );
   const taskIds = ["a", "b", "c"].map((suffix) => {
     const id = `task_${run.id}_${suffix}`;
@@ -71,10 +73,22 @@ describe("orchestration metrics", () => {
 
     sendAgentMessage(db, {
       runId: run.id,
+      toAgent: "mark",
       toTaskId: taskIds[2],
       kind: "handoff",
       correlationId: `${run.id}:dead`,
-      payload: { title: "上游" },
+      payload: {
+        fromTaskId: taskIds[0],
+        title: "上游",
+        agentKey: "mark",
+        excerpt: "上游摘要",
+        outputDigest: "digest",
+        artifact: null,
+        upstreamArtifacts: ["需求"],
+        owner: "mark",
+        acceptanceCriteria: ["完成"],
+        failureTakeover: "macro",
+      },
     });
     deadLetterMessagesForTask(db, taskIds[2], "上游失败");
 

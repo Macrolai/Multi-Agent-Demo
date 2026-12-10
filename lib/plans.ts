@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
-import { insertPlanTasks, planTasksSnapshot } from "@/lib/plan-tasks";
+import { insertPlanTasks, planTasksSnapshot, validatePlanTasks } from "@/lib/plan-tasks";
 import type { PlanOutcome } from "@/lib/planning";
+import { TaskEnvelopeError, type EnvelopeIssue } from "@/lib/task-envelope";
 import { appendEvent } from "@/lib/run-events";
 import { tableExists } from "@/lib/snapshots";
 
@@ -133,7 +134,7 @@ export function initializePlan(
 
 export type ReplacePlanResult =
   | { ok: true; version: number; taskIds: string[]; removed: number; kept: number }
-  | { ok: false; code: string; message: string };
+  | { ok: false; code: string; message: string; issues?: EnvelopeIssue[] };
 
 export interface ReplacePlanInput {
   runId: string;
@@ -148,6 +149,15 @@ export interface ReplacePlanInput {
  * 调用方负责在成功后重新读取任务并触发执行。
  */
 export function replacePlan(db: DB, input: ReplacePlanInput): ReplacePlanResult {
+  // T3：在修改任何任务之前校验整份计划信封，避免部分写入后才发现不合规。
+  try {
+    validatePlanTasks(input.plan.tasks);
+  } catch (error) {
+    if (error instanceof TaskEnvelopeError) {
+      return { ok: false, code: error.code, message: error.message, issues: error.issues };
+    }
+    throw error;
+  }
   const replace = db.transaction((): ReplacePlanResult => {
     const run = db
       .prepare("SELECT status, cancel_requested FROM run WHERE id = ?")

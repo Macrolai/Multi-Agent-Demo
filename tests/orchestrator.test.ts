@@ -350,8 +350,10 @@ describe("lease sweep and multi-worker recovery", () => {
     db.prepare(
       `INSERT INTO task
         (id, run_id, title, assignee_key, status, goal_md, instructions_md,
-         acceptance_md, depends_on, purpose, sort_order)
-       VALUES (?, ?, ?, 'mark', 'todo', '目标', '说明', '["完成"]', '[]', '需求', 1)`,
+         acceptance_md, depends_on, purpose, expected_artifacts,
+         failure_takeover_key, timeout_ms, sort_order)
+       VALUES (?, ?, ?, 'mark', 'todo', '目标', '说明', '["完成"]', '[]', '需求',
+               '["需求"]', 'macro', 600000, 1)`,
     ).run(taskId, run.id, "租约任务");
     return { conversation: conversation.conversation, run, taskId };
   }
@@ -509,8 +511,10 @@ describe("DAG claim guard", () => {
     const insert = db.prepare(
       `INSERT INTO task
         (id, run_id, title, assignee_key, status, goal_md, instructions_md,
-         acceptance_md, depends_on, purpose, sort_order)
-       VALUES (?, ?, ?, 'mark', 'todo', '目标', '说明', '["完成"]', ?, '需求', ?)`,
+         acceptance_md, depends_on, purpose, expected_artifacts,
+         failure_takeover_key, timeout_ms, sort_order)
+       VALUES (?, ?, ?, 'mark', 'todo', '目标', '说明', '["完成"]', ?, '需求',
+               '["需求"]', 'macro', 600000, ?)`,
     );
     insert.run(firstId, run.id, "前置任务", "[]", 1);
     insert.run(secondId, run.id, "后续任务", JSON.stringify([firstId]), 2);

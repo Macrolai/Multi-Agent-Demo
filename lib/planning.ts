@@ -8,6 +8,12 @@ import {
 } from "@/lib/agents";
 import { createOpenAIStreamer, describeLlmError } from "@/lib/llm";
 import { isDirectMacroQuestion } from "@/lib/direct-answer";
+import {
+  DEFAULT_TASK_TIMEOUT_MS,
+  MAX_TASK_TIMEOUT_MS,
+  MIN_TASK_TIMEOUT_MS,
+  type FailureTakeoverKey,
+} from "@/lib/task-envelope";
 import type { LlmConfig, LlmStreamer } from "@/lib/llm";
 
 export type WorkerAgentKey = Exclude<AgentKey, "macro">;
@@ -26,6 +32,12 @@ export interface PlannedTask {
   dependsOn: string[];
   /** 产出文件名/用途，沿用原有 artifact 约定。 */
   purpose: string;
+  /** T3：预期产物（信封必填），默认回退为任务标题。 */
+  expectedArtifacts: string[];
+  /** T3：失败接管人；缺省由 Macro（编排者）接管。 */
+  failureTakeoverKey: FailureTakeoverKey;
+  /** T3：单次 Attempt 执行预算（毫秒）。 */
+  timeoutMs: number;
   /** 阶段 4：执行前需要人工审批（策略门禁）。 */
   requiresApproval: boolean;
 }
@@ -70,8 +82,9 @@ const PLAN_SYSTEM_PROMPT = [
   "你是 Atoms 多 Agent 团队的 Macro，负责拆解与协调。",
   "根据用户的真实需求，把工作分配给最合适的 Agent；不要机械地给每个 Agent 平均派活。",
   "只输出严格 JSON（不要 markdown 代码块、不要解释文字），格式：",
-  '{"tasks":[{"id":"t1","title":"短标题","goal":"任务目标","assignee":"mark","rationale":"为什么由该 Agent 负责","instructions":"执行说明","acceptance_criteria":["可验收标准"],"depends_on":[],"requires_approval":false}]}',
+  '{"tasks":[{"id":"t1","title":"短标题","goal":"任务目标","assignee":"mark","rationale":"为什么由该 Agent 负责","instructions":"执行说明","acceptance_criteria":["可验收标准"],"expected_artifacts":["预期产物文件名或说明"],"depends_on":[],"failure_takeover":"mark","timeout_minutes":10,"requires_approval":false}]}',
   "规则：1–8 项任务；id 唯一；assignee 只能是 mark/michael/martin/max；依赖只能引用已出现的 id 且不能成环；没有依赖时 depends_on 为空数组；只有高风险或需要人工确认的任务才把 requires_approval 设为 true。",
+  "每项任务必须给出 expected_artifacts（至少一项）、failure_takeover（失败时接管的 Agent，可用 mark/michael/martin/max/macro）与 timeout_minutes（1–1440，单次执行预算）。",
 ].join("\n");
 
 const AGENT_CAPABILITIES = WORKER_ORDER.map(
@@ -151,6 +164,30 @@ function normalize(value: string): string {
   return value.toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+/** T3：失败接管人允许 macro（编排者）或任一 Worker。 */
+function takeoverKey(value: unknown): FailureTakeoverKey | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "macro") return "macro";
+  return agentKey(normalized);
+}
+
+/** T3：单次执行预算按分钟输入，归一为毫秒并限制在允许区间。 */
+function timeoutMsFor(value: unknown, taskTitle: string): number {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_TASK_TIMEOUT_MS;
+  }
+  const minutes = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    throw new PlanValidationError(`任务「${taskTitle}」的 timeout_minutes 不合法`);
+  }
+  const ms = Math.round(minutes * 60_000);
+  if (ms < MIN_TASK_TIMEOUT_MS || ms > MAX_TASK_TIMEOUT_MS) {
+    throw new PlanValidationError(`任务「${taskTitle}」的 timeout_minutes 超出允许范围`);
+  }
+  return ms;
+}
+
 function extractJson(text: string): unknown {
   const cleaned = text
     .replace(/```json/gi, "")
@@ -210,6 +247,28 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
       item.acceptance_criteria ?? item.acceptanceCriteria,
       "acceptance_criteria",
     );
+    // T3：预期产物为信封必填；规划适配层在 LLM 缺省时回退为任务标题。
+    const rawExpected = item.expected_artifacts ?? item.expectedArtifacts;
+    const expectedArtifacts =
+      rawExpected === undefined || rawExpected === null
+        ? [title]
+        : stringArray(rawExpected, "expected_artifacts");
+    // T3：失败接管人缺省由 Macro（编排者）接管；显式给出时必须合法。
+    const rawTakeover = item.failure_takeover ?? item.failureTakeover;
+    let failureTakeoverKey: FailureTakeoverKey = "macro";
+    if (rawTakeover !== undefined && rawTakeover !== null && rawTakeover !== "") {
+      const parsedTakeover = takeoverKey(rawTakeover);
+      if (!parsedTakeover) {
+        throw new PlanValidationError(
+          `任务「${title}」的失败接管人「${String(rawTakeover)}」不合法`,
+        );
+      }
+      failureTakeoverKey = parsedTakeover;
+    }
+    const timeoutMs = timeoutMsFor(
+      item.timeout_minutes ?? item.timeoutMinutes,
+      title,
+    );
     const rawDepends = item.depends_on ?? item.dependsOn ?? [];
     if (!Array.isArray(rawDepends)) {
       throw new PlanValidationError("depends_on 必须是数组");
@@ -237,6 +296,9 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
       acceptanceCriteria,
       dependsOn,
       purpose: title,
+      expectedArtifacts,
+      failureTakeoverKey,
+      timeoutMs,
       requiresApproval,
     };
   });
@@ -310,6 +372,9 @@ function directPlan(agent: WorkerAgentKey, input: string): PlanOutcome {
         acceptanceCriteria: ["回应覆盖用户请求", "输出结构清晰、可读"],
         dependsOn: [],
         purpose: AGENTS[agent].purpose,
+        expectedArtifacts: [AGENTS[agent].purpose],
+        failureTakeoverKey: "macro",
+        timeoutMs: DEFAULT_TASK_TIMEOUT_MS,
         requiresApproval: false,
       },
     ],
@@ -331,6 +396,9 @@ function fallbackPlan(input: string, reason: string): PlanOutcome {
     acceptanceCriteria: ["产出完整、可读，并覆盖目标中的明确要求"],
     dependsOn: [],
     purpose: task.purpose,
+    expectedArtifacts: [task.purpose],
+    failureTakeoverKey: "macro",
+    timeoutMs: DEFAULT_TASK_TIMEOUT_MS,
     requiresApproval: false,
   }));
   return {

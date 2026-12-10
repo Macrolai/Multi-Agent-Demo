@@ -103,6 +103,9 @@ function newPlanOutcome(): PlanOutcome {
         acceptanceCriteria: ["覆盖核心路径"],
         dependsOn: [],
         purpose: "测试报告",
+        expectedArtifacts: ["测试报告"],
+        failureTakeoverKey: "macro",
+        timeoutMs: 600000,
         requiresApproval: false,
       },
     ],
@@ -311,8 +314,10 @@ describe("compensation workflow", () => {
     db.prepare(
       `INSERT INTO task
         (id, run_id, title, assignee_key, status, goal_md, instructions_md,
-         acceptance_md, depends_on, purpose, sort_order)
-       VALUES (?, ?, '补偿任务', 'mark', 'failed', '目标', '说明', '["完成"]', '[]', '需求', 1)`,
+         acceptance_md, depends_on, purpose, expected_artifacts,
+         failure_takeover_key, timeout_ms, sort_order)
+       VALUES (?, ?, '补偿任务', 'mark', 'failed', '目标', '说明', '["完成"]', '[]', '需求',
+               '["需求"]', 'macro', 600000, 1)`,
     ).run(taskId, run.id);
     db.prepare(
       `INSERT INTO artifact

@@ -185,6 +185,15 @@ ATOMS_LLM_MODEL=deepseek-chat
 - **配额入口统一**：`createRun` 统一执行租户并发/预算检查并抛出 `RunQuotaExceededError`；正常发送、重试、定时任务三条创建 Run 的路径不再存在旁路（重试返回 429，定时任务记录失败且不留空会话）。恢复路径只接管已有 Run，不创建新 Run。
 - **迁移/回滚**：`task_workspace` 为新增表；工作区是隔离与审计设施，创建失败时降级为原有直接落盘，不阻塞执行主链路。详细设计、提交处置与验证记录见 `docs/t2-execution-isolation.md`。
 
+### D17 任务信封与 Handoff 契约（T3）
+
+- **强制任务信封**：新增 `lib/task-envelope.ts`。任务必须带负责人、输入（goal/instructions）、预期产物、依赖、验收条件、失败接管人、预算/超时与审批要求；缺任一必填项返回结构化 `TaskEnvelopeError`（稳定 issue code）。
+- **统一校验入口**：计划创建/重规划（`insertPlanTasks` / `replacePlan`）、任务领取（`claimTaskAttempt`）、handoff 发送（`sendAgentMessage`）、mailbox 消费（`consumeMessagesForTask`）与恢复执行（`enforceRunTaskEnvelopes`）共用同一校验；不合规任务标记 `failed` 并写 `task.contract_rejected`。
+- **Handoff 契约**：handoff 必须记录上游产物、下游验收条件、当前负责人与失败接管人，且负责人与消息目标一致；消费期再次校验，非法交接进入死信。
+- **Mailbox 可靠性**：同 consumer 重复投递幂等；`ATOMS_MAILBOX_MAX_DELIVERIES`（默认 5）控制投递上限，超限消息进入 `dead_letter` 并写 `message.dead_letter`，`mailbox_dead_letter` 告警可见。
+- **超时预算**：`timeout_ms` 作为单次 Attempt 预算，`executeTask` 用 `Promise.race` 强制截止，超时按 `transient / timeout` 进入有界重试。
+- **迁移**：`task` 新增 `expected_artifacts` / `failure_takeover_key` / `timeout_ms` 三列（additive）；旧任务按确定性默认值回填，升级后可继续恢复。详见 `docs/t3-task-envelope.md`。
+
 ### D11 上下文装配与审计（阶段 1）
 
 - 新增统一上下文装配器 `lib/context.ts`：附件与显式引用统一成带版本、来源 id、原始/实际字符数、截断标记的 sections。
@@ -246,10 +255,11 @@ ATOMS_LLM_MODEL=deepseek-chat
 
 ## 验收与验证
 
-- `npm test`：40 个文件 / **345 个测试通过**。
+- `npm test`：41 个文件 / **357 个测试通过**。
 - `npm run typecheck`：0；`npm run build`：0，无警告。
 - `npm run smoke`（真实服务）：项目→任务→Run→6 个产出→README→定时任务立即执行，全部通过。
 - T2 隔离与配额（`tests/t2-isolation.test.ts`）：两个 Agent 修改同一文件互不覆盖；工作区可追溯到基线提交/Task/Attempt/负责人；测试未通过不能合并；重试与定时任务在配额耗尽时统一拒绝；定时任务路径同样执行策略门禁；恢复扫描不新增 Run。详见 `docs/t2-execution-isolation.md`。
+- T3 任务信封与 Handoff（`tests/t3-envelope.test.ts`）：缺验收条件/失败接管人/预期产物的计划零写入；领取与恢复入口拒绝不合规任务；非法 handoff 进入死信；重复投递幂等；超过投递上限进入死信并触发告警；重启后 Task/Attempt/mailbox/死信可恢复；超时预算强制截止；旧任务回填后可继续恢复。详见 `docs/t3-task-envelope.md`。
 - `npm run visual:check`：7 个视图（首页/项目/任务/定时任务 × 1440/375）哈希一致。
 - 真实运行 E2E（Chrome 无头 + Next 生产构建）：
   - D1/D2：项目创建、改名、重绑、目录异常横幅与恢复、删除留存。
@@ -298,7 +308,7 @@ components/          侧栏、Header、输入区、消息流、执行面板、�
 lib/                 领域：projects、folders、conversations、runs、artifacts、attachments、schedules、workspaces、runtime
 tests/               Vitest（领域/API/组件）
 scripts/             seed / reset / smoke / pressure bench
-docs/                编排基线、阶段 4 运营说明、T2 执行隔离与配额说明
+docs/                编排基线、阶段 4 运营说明、T2 执行隔离、T3 任务信封说明
 data/                SQLite 与上传文件（gitignore）
 demo-workspace/      演示项目文件夹（gitignore）
 ```
@@ -306,6 +316,7 @@ demo-workspace/      演示项目文件夹（gitignore）
 ## 偏差与剩余项
 
 - **T2 执行隔离**：工作区是“等价隔离工作区”（独立目录 + 基线提交 + 生命周期 + 显式合并），不是每次 Attempt 一个 git worktree；目录默认在系统临时目录，生产需设 `ATOMS_WORKSPACE_ROOT`。工作区“测试”步骤默认是产物内容校验（非空、≤2MB），不代表每个任务都跑全量测试。详见 `docs/t2-execution-isolation.md`。
+- **T3 任务信封**：失败接管人目前只写 `task.takeover_required` 审计事件，不自动派发接管任务；超时只约束 Agent 调用本身；`ATOMS_MAILBOX_MAX_DELIVERIES` 未接入页面配置。旧任务回填使用确定性默认值，无法还原真实接管责任。详见 `docs/t3-task-envelope.md`。
 - **编排阶段 4**：计划版本/重规划、审批门禁、租户配额与成本、补偿、Prometheus 与 W3C trace 已落地；重规划为显式触发（未内建自动重规划），审批为单级人工决策，成本按字符估算，租户隔离目前覆盖 Run 与用量维度（登录仍为单账号）。Prometheus 为抓取端点、未内置 OTLP exporter。生产化人工事项见 `docs/phase4-operations.md`。
 - **恢复边界**：Checkpoint 仍落在任务边界，任务执行中途退出会按租约把 Attempt 记为 `lost` 并重试整项任务，不承诺工具级断点续跑；非幂等外部副作用需按 `side_effect_log` 人工确认。
 - **Agent 引擎**：通过 `lib/llm/` 接入 OpenAI-compatible Chat Completions；Macro 由 LLM 动态拆解并按需求分配任务。未配置 `ATOMS_LLM_API_KEY` / `ATOMS_LLM_BASE_URL` 或规划失败时，降级到 `lib/agents.ts` 的离线规则并在计划中明确标注；离线规则按固定角色顺序拆解，仅用于演示兜底。

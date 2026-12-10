@@ -42,7 +42,15 @@ export async function POST(
     plan,
     reason: feedback.trim() || "手动重规划",
   });
-  if (!replaced.ok) return fail(replaced.code, replaced.message, 409);
+  if (!replaced.ok) {
+    // T3：任务信封不合规属于请求内容问题，不是状态冲突。
+    return fail(
+      replaced.code,
+      replaced.message,
+      replaced.code === "task_envelope_invalid" ? 422 : 409,
+      replaced.issues,
+    );
+  }
 
   if (process.env.ATOMS_EXECUTOR_DISABLED !== "1") {
     void executeRun(db, id).catch((error) => {

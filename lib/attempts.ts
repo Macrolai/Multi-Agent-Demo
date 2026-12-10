@@ -2,6 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
 import type { ErrorClass } from "@/lib/run-errors";
+import {
+  issuesForPersistedTask,
+  rejectTaskContract,
+  type TaskEnvelopeRow,
+} from "@/lib/task-envelope";
 
 export type AttemptStatus =
   | "leased"
@@ -183,13 +188,21 @@ export function claimTaskAttempt(db: DB, input: ClaimAttemptInput): TaskAttempt 
   const attemptId = `attempt_${randomUUID()}`;
   const claim = db.transaction(() => {
     const task = db
-      .prepare(
-        "SELECT status, version, max_attempts, depends_on FROM task WHERE id = ? AND run_id = ?",
-      )
-      .get(input.taskId, input.runId) as
-      | { status: string; version: number; max_attempts: number; depends_on: string | null }
-      | undefined;
+      .prepare("SELECT * FROM task WHERE id = ? AND run_id = ?")
+      .get(input.taskId, input.runId) as TaskEnvelopeRow | undefined;
     if (!task || (task.status !== "todo" && task.status !== "ready")) return null;
+    // T3：领取前校验任务信封；不合规任务直接失败，不产生 Attempt。
+    const envelopeIssues = issuesForPersistedTask(task);
+    if (envelopeIssues.length > 0) {
+      rejectTaskContract(db, {
+        runId: input.runId,
+        taskId: input.taskId,
+        title: task.title,
+        agentKey: task.assignee_key,
+        issues: envelopeIssues,
+      });
+      return null;
+    }
     // DAG 约束在领取事务内校验：前置任务未全部成功时不可领取。
     for (const dependency of parseDependencyIds(task.depends_on)) {
       const row = db
@@ -208,7 +221,7 @@ export function claimTaskAttempt(db: DB, input: ClaimAttemptInput): TaskAttempt 
       .prepare("SELECT COALESCE(MAX(attempt_no), 0) AS value FROM task_attempt WHERE task_id = ?")
       .get(input.taskId) as { value: number };
     const attemptNo = last.value + 1;
-    if (attemptNo > task.max_attempts) return null;
+    if (attemptNo > (task.max_attempts ?? 3)) return null;
 
     const taken = db
       .prepare(

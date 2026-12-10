@@ -66,8 +66,10 @@ function insertTask(
   db.prepare(
     `INSERT INTO task
       (id, run_id, title, assignee_key, status, goal_md, instructions_md,
-       acceptance_md, depends_on, purpose, sort_order)
-     VALUES (?, ?, ?, ?, 'todo', '目标', '说明', '["完成"]', '[]', '需求', ?)`,
+       acceptance_md, depends_on, purpose, expected_artifacts,
+       failure_takeover_key, timeout_ms, sort_order)
+     VALUES (?, ?, ?, ?, 'todo', '目标', '说明', '["完成"]', '[]', '需求',
+             '["需求"]', 'macro', 600000, ?)`,
   ).run(id, runId, `任务 ${id}`, agent, sortOrder);
 }
 

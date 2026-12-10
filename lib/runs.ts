@@ -68,6 +68,7 @@ import {
   acknowledgeMessagesForTask,
   consumeMessagesForTask,
   deadLetterMessagesForTask,
+  HandoffContractError,
   listMessagesForRun,
   renderHandoffText,
   sendAgentMessage,
@@ -77,6 +78,12 @@ import {
   createLlmAgentAdapter,
   type AgentAdapter,
 } from "@/lib/execution";
+import {
+  enforceRunTaskEnvelopes,
+  rejectTaskContract,
+  TaskEnvelopeError,
+  type FailureTakeoverKey,
+} from "@/lib/task-envelope";
 import { getRunSnapshot, writeRunSnapshotFromDb, type RunSnapshot } from "@/lib/snapshots";
 import {
   initializePlan,
@@ -181,6 +188,10 @@ export interface RunTask {
   instructionsMd: string | null;
   acceptanceCriteria: string[];
   dependsOn: string[];
+  /** T3：任务信封的预期产物、失败接管人与单次执行超时预算。 */
+  expectedArtifacts: string[];
+  failureTakeover: FailureTakeoverKey;
+  timeoutMs: number;
   /** 产出用途（恢复执行时不再依赖内存中的 Plan）。 */
   purpose: string | null;
   errorClass: string | null;
@@ -229,6 +240,9 @@ interface TaskRow {
   instructions_md: string | null;
   acceptance_md: string | null;
   depends_on: string | null;
+  expected_artifacts: string | null;
+  failure_takeover_key: string | null;
+  timeout_ms: number | null;
   purpose: string | null;
   plan_version: number;
   requires_approval: number;
@@ -273,6 +287,9 @@ function toTask(row: TaskRow): RunTask {
     instructionsMd: row.instructions_md,
     acceptanceCriteria: parseStringArray(row.acceptance_md),
     dependsOn: parseStringArray(row.depends_on),
+    expectedArtifacts: parseStringArray(row.expected_artifacts),
+    failureTakeover: (row.failure_takeover_key as FailureTakeoverKey | null) ?? "macro",
+    timeoutMs: row.timeout_ms && row.timeout_ms > 0 ? row.timeout_ms : 600_000,
     purpose: row.purpose,
     planVersion: row.plan_version,
     requiresApproval: row.requires_approval === 1,
@@ -898,11 +915,14 @@ async function executeRunBody(
   let tasks: RunTask[];
 
   if (resuming) {
+    // T3：恢复入口先校验未开始任务的信封；不合规任务失败，不进入执行队列。
+    const contractRejected = enforceRunTaskEnvelopes(db, runId);
     // 断点恢复：计划与任务已持久化，不重新规划，也不重跑已完成任务。
     appendEvent(db, runId, "run.resumed", {
       payload: {
         taskCount: existingTasks.length,
         done: existingTasks.filter((task) => task.status === "done").length,
+        contractRejected: contractRejected.length,
       },
     });
     const leaseExpired = leaseExpiredFailure();
@@ -1085,12 +1105,28 @@ async function executeRunBody(
       return getRun(db, runId)!;
     }
 
-    insertPlanTasks(db, {
-      runId,
-      tasks: plan.tasks,
-      planVersion: 1,
-      maxAttempts: retryPolicy.maxAttempts,
-    });
+    try {
+      insertPlanTasks(db, {
+        runId,
+        tasks: plan.tasks,
+        planVersion: 1,
+        maxAttempts: retryPolicy.maxAttempts,
+      });
+    } catch (error) {
+      // T3：计划信封不完整时不写入任何任务，Run 直接失败并保留结构化原因。
+      if (error instanceof TaskEnvelopeError) {
+        appendEvent(db, runId, "task.contract_rejected", {
+          agentKey: "macro",
+          payload: { code: error.code, issues: error.issues },
+        });
+        setRunStatus(db, runId, "failed", error.message);
+        appendEvent(db, runId, "run.failed", {
+          payload: { error_code: error.code, issues: error.issues },
+        });
+        return getRun(db, runId)!;
+      }
+      throw error;
+    }
     db.prepare("UPDATE run SET plan_version = 1 WHERE id = ?").run(runId);
     initializePlan(db, runId, plan, 1);
     tasks = listRunTasks(db, runId);
@@ -1241,6 +1277,18 @@ async function executeRunBody(
     } catch (error) {
       console.error("run compensation failed", runId, error);
     }
+    // T3：把失败接管人写入审计事件，由其接手后续处理；不自动创建新任务。
+    appendEvent(db, runId, "task.takeover_required", {
+      agentKey: task.assigneeKey,
+      taskId: task.id,
+      correlationId: taskCorrelationId(runId, task.id),
+      payload: {
+        title: task.title,
+        failureTakeover: task.failureTakeover,
+        errorClass,
+        errorCode,
+      },
+    });
     setRunStatus(db, runId, "failed", errorCode);
     appendEvent(db, runId, "run.failed", {
       payload: {
@@ -1269,23 +1317,52 @@ async function executeRunBody(
   ): void => {
     const correlationBase = taskCorrelationId(runId, task.id);
     for (const dependent of dependentsOf(task.id)) {
-      const { message, created } = sendAgentMessage(db, {
-        runId,
-        fromAgent: task.assigneeKey,
-        toAgent: dependent.assigneeKey,
-        fromTaskId: task.id,
-        toTaskId: dependent.id,
-        kind: "handoff",
-        correlationId: `${correlationBase}->${dependent.id}`,
-        payload: {
+      let message: AgentMessage;
+      let created: boolean;
+      try {
+        const sent = sendAgentMessage(db, {
+          runId,
+          fromAgent: task.assigneeKey,
+          toAgent: dependent.assigneeKey,
           fromTaskId: task.id,
-          title: task.title,
-          agentKey: task.assigneeKey,
-          excerpt: output.slice(0, 600),
-          outputDigest: digestText(output),
-          artifact,
-        },
-      });
+          toTaskId: dependent.id,
+          kind: "handoff",
+          correlationId: `${correlationBase}->${dependent.id}`,
+          payload: {
+            fromTaskId: task.id,
+            title: task.title,
+            agentKey: task.assigneeKey,
+            excerpt: output.slice(0, 600),
+            outputDigest: digestText(output),
+            artifact,
+            // T3：显式 handoff 契约，记录上游产物、下游验收条件、负责人与失败接管人。
+            upstreamArtifacts: artifact
+              ? [artifact.relativePath]
+              : [task.purpose ?? task.title],
+            owner: dependent.assigneeKey,
+            acceptanceCriteria: dependent.acceptanceCriteria,
+            failureTakeover: dependent.failureTakeover,
+          },
+        });
+        message = sent.message;
+        created = sent.created;
+      } catch (error) {
+        if (error instanceof HandoffContractError) {
+          appendEvent(db, runId, "message.handoff_rejected", {
+            agentKey: task.assigneeKey,
+            taskId: dependent.id,
+            correlationId: correlationBase,
+            payload: { code: error.code, issues: error.issues },
+          });
+          db.prepare(
+            `UPDATE task SET status = 'failed', error_class = 'validation',
+                    error_message = ?, version = version + 1
+             WHERE id = ? AND status IN ('todo', 'ready')`,
+          ).run("上游 handoff 契约不完整", dependent.id);
+          continue;
+        }
+        throw error;
+      }
       if (created) {
         appendEvent(db, runId, "message.handoff", {
           agentKey: task.assigneeKey,
@@ -1407,6 +1484,15 @@ async function executeRunBody(
         if (!attempt) {
           const fresh = listRunTasks(db, runId).find((item) => item.id === task.id);
           if (fresh?.status === "done") return { task, status: "done" };
+          // T3：领取被拒且任务已因信封不合规失败时，按契约错误终止。
+          if (fresh?.status === "failed" && fresh.errorClass === "validation") {
+            return {
+              task: fresh,
+              status: "failed",
+              errorCode: "task_contract_invalid",
+              errorClass: "validation",
+            };
+          }
           // 已被其他 Worker 领取或任务不可领取：让出，不覆盖现场。
           return { task, status: "yield" };
         }
@@ -1482,8 +1568,19 @@ async function executeRunBody(
             runId,
             task.assigneeKey,
             task.id,
-            (hooks) =>
-              agentAdapter.invoke(
+            (hooks) => {
+              // T3：按任务信封的 timeout 预算强制截止，超时纳入瞬时可重试类别。
+              const timeoutMs = task.timeoutMs;
+              let timedOut = false;
+              let timer: NodeJS.Timeout | undefined;
+              const timeout = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  reject(new Error(`任务执行超时（预算 ${timeoutMs}ms）`));
+                }, timeoutMs);
+                timer.unref?.();
+              });
+              const invocation = agentAdapter.invoke(
                 {
                   runId,
                   taskId: task.id,
@@ -1496,14 +1593,22 @@ async function executeRunBody(
                   project: context,
                   conversationId: run.conversationId,
                   idempotencyKey: started.idempotencyKey,
-                  deadlineAt: started.leaseUntil,
+                  deadlineAt: new Date(Date.now() + timeoutMs).toISOString(),
                 },
                 {
                   isCancelled: hooks.isCancelled,
-                  onThinking: hooks.onThinking,
-                  onDelta: hooks.onDelta,
+                  onThinking: (text) => {
+                    if (!timedOut) hooks.onThinking?.(text);
+                  },
+                  onDelta: (text) => {
+                    if (!timedOut) hooks.onDelta?.(text);
+                  },
                 },
-              ),
+              );
+              return Promise.race([invocation, timeout]).finally(() => {
+                if (timer) clearTimeout(timer);
+              });
+            },
             delay,
             true,
             { attemptId: started.id, correlationId },

@@ -50,6 +50,11 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   ensureColumn(db, "project", "tenant_id", "TEXT NOT NULL DEFAULT 'default'");
   ensureColumn(db, "task", "plan_version", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "task", "requires_approval", "INTEGER NOT NULL DEFAULT 0");
+  // T3：任务信封（预期产物、失败接管人、单次执行超时）。
+  ensureColumn(db, "task", "expected_artifacts", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "task", "failure_takeover_key", "TEXT");
+  ensureColumn(db, "task", "timeout_ms", "INTEGER NOT NULL DEFAULT 600000");
+  backfillTaskEnvelopes(db);
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_run_event_attempt ON run_event(attempt_id)",
   );
@@ -82,6 +87,73 @@ function ensureColumn(db: DB, table: string, column: string, type: string): void
   if (!columns.some((item) => item.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
+}
+
+function parseStringArray(value: string | null): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * T3 迁移：历史任务在信封字段引入前创建，升级时补齐确定性默认值，
+ * 保证旧 Run 仍可恢复；只补缺失项，不覆盖已有值。
+ */
+function backfillTaskEnvelopes(db: DB): void {
+  const rows = db
+    .prepare(
+      `SELECT id, title, goal_md, instructions_md, acceptance_md, purpose,
+              expected_artifacts, failure_takeover_key, timeout_ms
+       FROM task`,
+    )
+    .all() as {
+    id: string;
+    title: string;
+    goal_md: string | null;
+    instructions_md: string | null;
+    acceptance_md: string | null;
+    purpose: string | null;
+    expected_artifacts: string | null;
+    failure_takeover_key: string | null;
+    timeout_ms: number | null;
+  }[];
+  if (rows.length === 0) return;
+  const update = db.prepare(
+    `UPDATE task
+     SET goal_md = ?, instructions_md = ?, acceptance_md = ?,
+         expected_artifacts = ?, failure_takeover_key = ?, timeout_ms = ?
+     WHERE id = ?`,
+  );
+  const backfill = db.transaction(() => {
+    for (const row of rows) {
+      const goal = row.goal_md?.trim() ? row.goal_md : row.title;
+      const instructions = row.instructions_md?.trim()
+        ? row.instructions_md
+        : goal;
+      const acceptance = parseStringArray(row.acceptance_md);
+      const expected = parseStringArray(row.expected_artifacts);
+      update.run(
+        goal,
+        instructions,
+        acceptance.length > 0
+          ? row.acceptance_md
+          : JSON.stringify(["产出完整、可读，并覆盖目标中的明确要求"]),
+        expected.length > 0
+          ? row.expected_artifacts
+          : JSON.stringify([row.purpose?.trim() || row.title]),
+        row.failure_takeover_key?.trim() || "macro",
+        row.timeout_ms && row.timeout_ms > 0 ? row.timeout_ms : 600000,
+        row.id,
+      );
+    }
+  });
+  backfill();
 }
 
 function seedAgentProfiles(db: DB): void {

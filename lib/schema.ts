@@ -144,6 +144,10 @@ CREATE TABLE IF NOT EXISTS task (
   max_attempts INTEGER NOT NULL DEFAULT 3,
   plan_version INTEGER NOT NULL DEFAULT 1,
   requires_approval INTEGER NOT NULL DEFAULT 0,
+  -- T3：任务信封。预期产物、失败接管人与单次执行超时预算。
+  expected_artifacts TEXT NOT NULL DEFAULT '[]',
+  failure_takeover_key TEXT,
+  timeout_ms INTEGER NOT NULL DEFAULT 600000,
   error_class TEXT,
   error_message TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
