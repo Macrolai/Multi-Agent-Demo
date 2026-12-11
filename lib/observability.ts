@@ -1,7 +1,7 @@
 import { countArchivedEvents } from "@/lib/archive";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
-import { tableExists } from "@/lib/snapshots";
+import { columnExists, tableExists } from "@/lib/snapshots";
 
 /**
  * 阶段 3：最小可观测性。
@@ -60,6 +60,32 @@ export interface OrchestrationMetrics {
     acknowledged: number;
     deadLetter: number;
   };
+  /** T5：风险、升级、审批与补偿维度。 */
+  governance: {
+    risk: { low: number; medium: number; high: number; critical: number };
+    runsAtRisk: number;
+    escalations: {
+      open: number;
+      waitingInput: number;
+      resolved: number;
+      terminal: number;
+    };
+    approvals: {
+      pending: number;
+      approved: number;
+      rejected: number;
+      expired: number;
+      escalated: number;
+    };
+    compensations: {
+      pending: number;
+      running: number;
+      succeeded: number;
+      failed: number;
+      unknown: number;
+      skipped: number;
+    };
+  };
   events: { live: number; archived: number };
   alerts: OrchestrationAlert[];
 }
@@ -71,6 +97,12 @@ export const ALERT_THRESHOLDS = {
   mailboxPending: 100,
   stalledRunMs: 30 * 60_000,
   liveEvents: 200_000,
+  highRiskTasks: 1,
+  escalationWaiting: 1,
+  escalationTerminal: 1,
+  compensationUnknown: 1,
+  compensationFailed: 1,
+  approvalTimeout: 1,
 } as const;
 
 function countBy(db: DB, table: string, column: string): Record<string, number> {
@@ -162,6 +194,64 @@ export function evaluateAlerts(
       threshold: thresholds.liveEvents,
     });
   }
+  const highRisk =
+    metrics.governance.risk.high + metrics.governance.risk.critical;
+  if (highRisk >= thresholds.highRiskTasks) {
+    alerts.push({
+      code: "high_risk_tasks",
+      severity: "warning",
+      message: "存在高风险任务，检查审批与独立验证证据",
+      value: highRisk,
+      threshold: thresholds.highRiskTasks,
+    });
+  }
+  if (metrics.governance.escalations.waitingInput >= thresholds.escalationWaiting) {
+    alerts.push({
+      code: "escalation_waiting_input",
+      severity: "warning",
+      message: "存在等待人工决策的升级，检查审批时限",
+      value: metrics.governance.escalations.waitingInput,
+      threshold: thresholds.escalationWaiting,
+    });
+  }
+  if (metrics.governance.escalations.terminal >= thresholds.escalationTerminal) {
+    alerts.push({
+      code: "escalation_terminal",
+      severity: "warning",
+      message: "存在进入终态的升级，需要复盘失败接管与超时原因",
+      value: metrics.governance.escalations.terminal,
+      threshold: thresholds.escalationTerminal,
+    });
+  }
+  if (metrics.governance.compensations.unknown >= thresholds.compensationUnknown) {
+    alerts.push({
+      code: "compensation_unknown",
+      severity: "critical",
+      message: "存在结果未知的补偿动作，外部副作用需人工确认",
+      value: metrics.governance.compensations.unknown,
+      threshold: thresholds.compensationUnknown,
+    });
+  }
+  if (metrics.governance.compensations.failed >= thresholds.compensationFailed) {
+    alerts.push({
+      code: "compensation_failed",
+      severity: "warning",
+      message: "补偿动作失败并保留现场，可人工重试或放弃",
+      value: metrics.governance.compensations.failed,
+      threshold: thresholds.compensationFailed,
+    });
+  }
+  const approvalTimeout =
+    metrics.governance.approvals.expired + metrics.governance.approvals.escalated;
+  if (approvalTimeout >= thresholds.approvalTimeout) {
+    alerts.push({
+      code: "approval_timeout",
+      severity: "warning",
+      message: "存在审批超时自动拒绝或升级的决策",
+      value: approvalTimeout,
+      threshold: thresholds.approvalTimeout,
+    });
+  }
   return alerts;
 }
 
@@ -222,6 +312,22 @@ export function collectMetrics(db: DB, now: Date = new Date()): OrchestrationMet
     .get() as { count: number; value: number | null };
   const liveEvents = scalar(db, "SELECT COUNT(*) AS value FROM run_event");
 
+  const taskRiskCounts = columnExists(db, "task", "risk_level")
+    ? countBy(db, "task", "risk_level")
+    : {};
+  const runRiskCounts = columnExists(db, "run", "risk_level")
+    ? countBy(db, "run", "risk_level")
+    : {};
+  const escalationCounts = tableExists(db, "run_escalation")
+    ? countBy(db, "run_escalation", "status")
+    : {};
+  const decisionCounts = tableExists(db, "run_decision")
+    ? countBy(db, "run_decision", "status")
+    : {};
+  const compensationCounts = tableExists(db, "compensation_action")
+    ? countBy(db, "compensation_action", "status")
+    : {};
+
   const metrics: OrchestrationMetrics = {
     generatedAt: nowIso(),
     runs: {
@@ -263,6 +369,36 @@ export function collectMetrics(db: DB, now: Date = new Date()): OrchestrationMet
       consumed: mailboxCounts.consumed ?? 0,
       acknowledged: mailboxCounts.acknowledged ?? 0,
       deadLetter: mailboxCounts.dead_letter ?? 0,
+    },
+    governance: {
+      risk: {
+        low: taskRiskCounts.low ?? 0,
+        medium: taskRiskCounts.medium ?? 0,
+        high: taskRiskCounts.high ?? 0,
+        critical: taskRiskCounts.critical ?? 0,
+      },
+      runsAtRisk: (runRiskCounts.high ?? 0) + (runRiskCounts.critical ?? 0),
+      escalations: {
+        open: escalationCounts.open ?? 0,
+        waitingInput: escalationCounts.waiting_input ?? 0,
+        resolved: escalationCounts.resolved ?? 0,
+        terminal: escalationCounts.terminal ?? 0,
+      },
+      approvals: {
+        pending: decisionCounts.pending ?? 0,
+        approved: decisionCounts.approved ?? 0,
+        rejected: decisionCounts.rejected ?? 0,
+        expired: decisionCounts.expired ?? 0,
+        escalated: decisionCounts.escalated ?? 0,
+      },
+      compensations: {
+        pending: compensationCounts.pending ?? 0,
+        running: compensationCounts.running ?? 0,
+        succeeded: compensationCounts.succeeded ?? 0,
+        failed: compensationCounts.failed ?? 0,
+        unknown: compensationCounts.unknown ?? 0,
+        skipped: compensationCounts.skipped ?? 0,
+      },
     },
     events: { live: liveEvents, archived: countArchivedEvents(db) },
     alerts: [],

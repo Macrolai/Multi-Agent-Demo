@@ -1,3 +1,4 @@
+import { runCompensations, enqueueRunCompensations } from "@/lib/compensation";
 import { getDb } from "@/lib/db";
 import { loadRunContextBundle } from "@/lib/context";
 import { fail, ok, readJson } from "@/lib/http";
@@ -53,6 +54,13 @@ export async function POST(
   }
 
   if (process.env.ATOMS_EXECUTOR_DISABLED !== "1") {
+    // T5：重规划替换的未完成任务也走同一补偿账本。
+    try {
+      enqueueRunCompensations(db, { runId: id, reason: "plan_replaced" });
+      await runCompensations(db, id);
+    } catch (error) {
+      console.error("replan compensation failed", id, error);
+    }
     void executeRun(db, id).catch((error) => {
       console.error("replanned run execution failed", id, error);
     });

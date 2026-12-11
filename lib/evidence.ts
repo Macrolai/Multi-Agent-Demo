@@ -1,7 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
+import {
+  parseRiskReasons,
+  RISK_LEVEL_RANK,
+  riskRequiresApproval,
+  riskRequiredEvidenceLevel,
+  type RiskLevel,
+  type RiskReason,
+} from "@/lib/risk";
 import { appendEvent } from "@/lib/run-events";
+import { columnExists } from "@/lib/snapshots";
 
 /**
  * T4：统一证据账本与完成门禁。
@@ -326,6 +335,9 @@ export interface TaskCompletionGate {
   passed: boolean;
   acceptanceStatus: TaskAcceptanceStatus;
   requiredLevel: EvidenceSourceLevel;
+  /** T5：风险等级与判定原因参与完成门禁。 */
+  riskLevel: RiskLevel;
+  riskReasons: RiskReason[];
   issues: EvidenceGateIssue[];
   conflicts: EvidenceConflict[];
   evidenceCounts: Record<EvidenceSourceLevel, number>;
@@ -337,6 +349,9 @@ interface GateTaskRow {
   status: string;
   requires_approval: number;
   acceptance_status: string | null;
+  expected_artifacts: string | null;
+  risk_level?: string | null;
+  risk_reasons_json?: string | null;
 }
 
 /** 默认 requirement 为 platform_fact；可用 ATOMS_EVIDENCE_MIN_LEVEL 提高到独立验证。 */
@@ -407,14 +422,26 @@ export function evaluateTaskCompletionGate(
   taskId: string,
   options: { minLevel?: EvidenceSourceLevel } = {},
 ): TaskCompletionGate | null {
+  const riskColumns = columnExists(db, "task", "risk_level")
+    ? ", risk_level, risk_reasons_json"
+    : "";
   const task = db
     .prepare(
-      "SELECT id, run_id, status, requires_approval, acceptance_status FROM task WHERE id = ?",
+      `SELECT id, run_id, status, requires_approval, acceptance_status,
+              expected_artifacts${riskColumns}
+       FROM task WHERE id = ?`,
     )
     .get(taskId) as GateTaskRow | undefined;
   if (!task) return null;
 
-  const requiredLevel = options.minLevel ?? resolveEvidenceMinLevel();
+  const riskLevel = (task.risk_level ?? "low") as RiskLevel;
+  const riskReasons = parseRiskReasons(task.risk_reasons_json);
+  const baseLevel = options.minLevel ?? resolveEvidenceMinLevel();
+  const riskLevelRequirement = riskRequiredEvidenceLevel(riskLevel);
+  const requiredLevel: EvidenceSourceLevel =
+    SOURCE_LEVEL_RANK[riskLevelRequirement] > SOURCE_LEVEL_RANK[baseLevel]
+      ? riskLevelRequirement
+      : baseLevel;
   const records = listEvidenceForTask(db, taskId);
   const evidenceCounts: Record<EvidenceSourceLevel, number> = {
     agent_claim: 0,
@@ -469,14 +496,32 @@ export function evaluateTaskCompletionGate(
     });
   }
 
+  // T5：高风险任务除验证证据外必须有人工通过的审批；风险来源写入门禁结果。
+  const riskNeedsApproval = riskRequiresApproval(riskLevel);
   if (
-    task.requires_approval === 1 &&
+    (task.requires_approval === 1 || riskNeedsApproval) &&
     !records.some((record) => record.kind === "approval" && record.result === "passed")
   ) {
     issues.push({
-      code: "approval_evidence_missing",
-      message: "任务要求审批，但账本中没有通过的审批记录",
+      code: riskNeedsApproval ? "risk_approval_missing" : "approval_evidence_missing",
+      message: riskNeedsApproval
+        ? `风险等级 ${riskLevel} 要求审批，但账本中没有通过的审批记录`
+        : "任务要求审批，但账本中没有通过的审批记录",
     });
+  }
+
+  // T5：高风险任务声明的关键产物必须实际落入产物证据。
+  const expectedArtifacts = parseJsonStringArray(task.expected_artifacts);
+  if (riskNeedsApproval && expectedArtifacts.length > 0) {
+    const artifactPassed = records.some(
+      (record) => record.kind === "artifact" && resultPasses(record.result),
+    );
+    if (!artifactPassed) {
+      issues.push({
+        code: "risk_artifact_missing",
+        message: `风险等级 ${riskLevel} 要求关键产物证据，但没有通过的 artifact 记录`,
+      });
+    }
   }
 
   const failedVerdicts = nonClaim.filter(
@@ -508,10 +553,24 @@ export function evaluateTaskCompletionGate(
     passed,
     acceptanceStatus: isDone ? (passed ? "ready" : "blocked") : "pending",
     requiredLevel,
+    riskLevel,
+    riskReasons,
     issues,
     conflicts,
     evidenceCounts,
   };
+}
+
+function parseJsonStringArray(value: string | null | undefined): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 /** 计算并落库任务门禁状态；只有状态变化时才写审计事件。 */
@@ -566,6 +625,7 @@ export interface RunCompletionGate {
   acceptanceStatus: RunAcceptanceStatus;
   passed: boolean;
   requiredLevel: EvidenceSourceLevel;
+  riskLevel: RiskLevel;
   issues: EvidenceGateIssue[];
   tasks: TaskCompletionGate[];
 }
@@ -587,10 +647,18 @@ export function evaluateRunCompletionGate(
       acceptanceStatus: "pending",
       passed: false,
       requiredLevel,
+      riskLevel: "low",
       issues: [{ code: "run_not_found", message: "执行不存在" }],
       tasks: [],
     };
   }
+
+  const runRiskRow = columnExists(db, "run", "risk_level")
+    ? (db.prepare("SELECT risk_level FROM run WHERE id = ?").get(runId) as
+        | { risk_level: string | null }
+        | undefined)
+    : undefined;
+  const runRiskLevel = (runRiskRow?.risk_level ?? "low") as RiskLevel;
 
   const taskIds = (
     db
@@ -647,9 +715,17 @@ export function evaluateRunCompletionGate(
     acceptanceStatus,
     passed: acceptanceStatus === "ready" || acceptanceStatus === "not_required",
     requiredLevel,
+    riskLevel: maxGateRiskLevel(runRiskLevel, tasks.map((gate) => gate.riskLevel)),
     issues,
     tasks,
   };
+}
+
+function maxGateRiskLevel(current: RiskLevel, levels: RiskLevel[]): RiskLevel {
+  return levels.reduce<RiskLevel>(
+    (max, level) => (RISK_LEVEL_RANK[level] > RISK_LEVEL_RANK[max] ? level : max),
+    current,
+  );
 }
 
 /** 计算并落库 Run 门禁状态；blocked/ready 变化时写审计事件。 */

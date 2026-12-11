@@ -40,6 +40,10 @@ export interface PlannedTask {
   timeoutMs: number;
   /** 阶段 4：执行前需要人工审批（策略门禁）。 */
   requiresApproval: boolean;
+  /** T5：风险分级提示（可选，缺省为 false/0）。 */
+  externalSideEffects?: boolean;
+  sensitiveData?: boolean;
+  tokenBudget?: number;
 }
 
 export interface PlanOutcome {
@@ -286,6 +290,11 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
 
     const requiresApproval =
       item.requires_approval === true || item.requiresApproval === true;
+    const rawTokenBudget = item.token_budget ?? item.tokenBudget ?? 0;
+    const tokenBudget =
+      typeof rawTokenBudget === "number" && Number.isFinite(rawTokenBudget) && rawTokenBudget > 0
+        ? Math.round(rawTokenBudget)
+        : 0;
     return {
       id,
       title,
@@ -300,6 +309,10 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
       failureTakeoverKey,
       timeoutMs,
       requiresApproval,
+      externalSideEffects:
+        item.external_side_effects === true || item.externalSideEffects === true,
+      sensitiveData: item.sensitive_data === true || item.sensitiveData === true,
+      tokenBudget,
     };
   });
 

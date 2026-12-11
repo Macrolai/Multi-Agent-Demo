@@ -111,6 +111,10 @@ CREATE TABLE IF NOT EXISTS run (
   usage_recorded INTEGER NOT NULL DEFAULT 0,
   -- T4：完成门禁的人工验收状态。
   acceptance_status TEXT NOT NULL DEFAULT 'pending',
+  -- T5：Run 级风险分级（任务风险聚合 + 跨租户等 Run 级信号）。
+  risk_level TEXT NOT NULL DEFAULT 'low',
+  risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+  risk_scored_at TEXT,
   started_at TEXT,
   finished_at TEXT
 );
@@ -152,6 +156,13 @@ CREATE TABLE IF NOT EXISTS task (
   timeout_ms INTEGER NOT NULL DEFAULT 600000,
   -- T4：任务完成门禁结果（pending / ready / blocked）。
   acceptance_status TEXT NOT NULL DEFAULT 'pending',
+  -- T5：风险分级输入与持久化判定结果。
+  external_side_effects INTEGER NOT NULL DEFAULT 0,
+  sensitive_data INTEGER NOT NULL DEFAULT 0,
+  token_budget INTEGER NOT NULL DEFAULT 0,
+  risk_level TEXT NOT NULL DEFAULT 'low',
+  risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+  risk_scored_at TEXT,
   error_class TEXT,
   error_message TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
@@ -300,7 +311,12 @@ CREATE TABLE IF NOT EXISTS run_decision (
   requested_at TEXT NOT NULL,
   decided_at TEXT,
   decided_by TEXT,
-  note TEXT
+  note TEXT,
+  -- T5：审批状态机（pending → approved | rejected | expired | escalated）。
+  risk_level TEXT,
+  deadline_at TEXT,
+  decided_basis TEXT,
+  escalation_id TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_run_decision_pending
@@ -339,11 +355,44 @@ CREATE TABLE IF NOT EXISTS compensation_action (
   payload_json TEXT NOT NULL DEFAULT '{}',
   result_json TEXT,
   error_message TEXT,
+  -- T5：补偿状态机与重试预算（pending / running / succeeded / failed / unknown）。
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  next_attempt_at TEXT,
+  lease_until TEXT,
+  unknown_reason TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_compensation_key ON compensation_action(idempotency_key);
+
+-- T5：超时升级链（重试耗尽 → 失败接管人 → 人工决策 → 终态）。
+-- 记录持久化，恢复扫描后仍能还原升级状态；同一任务最多一条未结升级。
+CREATE TABLE IF NOT EXISTS run_escalation (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES task(id) ON DELETE CASCADE,
+  attempt_id TEXT,
+  stage TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  level INTEGER NOT NULL DEFAULT 1,
+  reason TEXT NOT NULL,
+  error_class TEXT,
+  error_code TEXT,
+  takeover_key TEXT,
+  decision_id TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  deadline_at TEXT,
+  resolved_at TEXT,
+  resolved_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_escalation_run ON run_escalation(run_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_escalation_pending
+  ON run_escalation(task_id) WHERE status IN ('open', 'waiting_input');
 
 -- T2：每个 Task/Attempt 的隔离执行工作区（additive，可安全回滚删除）。
 -- 记录基线提交、负责人、创建时间与生命周期；工作区目录按 Attempt 唯一。

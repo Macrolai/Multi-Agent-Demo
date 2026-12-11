@@ -203,6 +203,16 @@ ATOMS_LLM_MODEL=deepseek-chat
 - **查询入口**：`GET /api/runs/[id]/evidence` 返回 Run → Task → Attempt 证据链、门禁、冲突与摘要校验；`POST /api/runs/[id]/evidence` 可补录外部测试/构建/截图/独立验证。`GET /api/runs/[id]` 的 detail 新增 `evidence`，Run/Task 返回 `acceptanceStatus`。
 - **迁移**：`evidence_record` 表与两个 `acceptance_status` 列均为 additive；历史 Run 保持 `pending` 不批量回填，不影响现有接口。详见 `docs/t4-evidence-ledger.md`。
 
+### D19 风险分级、超时升级与补偿工作流（T5）
+
+- **风险分级**：`lib/risk.ts` 依据持久化事实计算 `low/medium/high/critical` 与可审计原因（需要审批、外部副作用、敏感数据、高/临界 token 预算、未知失败接管人、跨租户、关键产物缺失、长执行预算）。等级与原因写入 `task/run.risk_level`、`risk_reasons_json`，同一输入可复现。
+- **执行门禁**：`high/critical` 任务在创建 Attempt 前必须有通过的审批；该判断不读取任何“跳过审批”的环境变量。完成门禁对高风险任务额外要求审批证据、关键产物证据，`critical` 默认要求 `independently_verified` 证据（`ATOMS_RISK_REQUIRE_INDEPENDENT_HIGH=1` 可把 `high` 也提升到独立验证）。
+- **超时升级链**：重试耗尽 / 租约丢失耗尽后写 `run_escalation`：`retry_exhausted → takeover → human_decision → terminal`。高风险任务进入 `waiting_input` 等待人工决策，低风险默认直接终态；每一步都写 `run_event`（task/attempt/correlation），重启恢复扫描后仍能还原。
+- **审批状态机**：`run_decision` 扩展为 `pending → approved | rejected | expired | escalated`，记录 `risk_level`、`deadline_at`、`decided_by`、`decided_basis` 与升级关联；超时按 `ATOMS_APPROVAL_TIMEOUT_ACTION`（默认 `reject`，可设 `escalate`）自动拒绝或转升级。决策结果继续写入 T4 `approval` 证据。
+- **补偿状态机**：`compensation_action` 扩展 `pending / running / succeeded / failed / unknown`，带 `attempts/max_attempts/next_attempt_at/lease_until/unknown_reason`。失败按有界退避重试；达到上限保留 `failed`；外部结果未知保留 `unknown` 且不自动重试；执行器中断由恢复扫描标记 `unknown`。`POST /api/runs/[id]/compensations/[compensationId]` 支持人工 `retry` / `abandon`。失败、取消与重规划统一走该账本。
+- **查询与指标**：`GET /api/runs/[id]/governance` 返回风险、升级、审批状态机、补偿与完成门禁；Run detail 新增 `riskLevel`/`escalations`。`/api/runtime/metrics` 与 Prometheus 新增风险、升级、审批、补偿维度及对应告警。
+- **迁移/回滚**：T5 为 additive（`run_escalation` 表 + 若干列）；旧库启动自动补齐；删除新表/列后核心读取仍可用。详见 `docs/t5-governance.md`。
+
 ### D11 上下文装配与审计（阶段 1）
 
 - 新增统一上下文装配器 `lib/context.ts`：附件与显式引用统一成带版本、来源 id、原始/实际字符数、截断标记的 sections。
@@ -264,12 +274,13 @@ ATOMS_LLM_MODEL=deepseek-chat
 
 ## 验收与验证
 
-- `npm test`：42 个文件 / **367 个测试通过**。
+- `npm test`：43 个文件 / **381 个测试通过**。
 - `npm run typecheck`：0；`npm run build`：0，无警告。
 - `npm run smoke`（真实服务）：项目→任务→Run→6 个产出→README→定时任务立即执行，全部通过。
 - T2 隔离与配额（`tests/t2-isolation.test.ts`）：两个 Agent 修改同一文件互不覆盖；工作区可追溯到基线提交/Task/Attempt/负责人；测试未通过不能合并；重试与定时任务在配额耗尽时统一拒绝；定时任务路径同样执行策略门禁；恢复扫描不新增 Run。详见 `docs/t2-execution-isolation.md`。
 - T3 任务信封与 Handoff（`tests/t3-envelope.test.ts`）：缺验收条件/失败接管人/预期产物的计划零写入；领取与恢复入口拒绝不合规任务；非法 handoff 进入死信；重复投递幂等；超过投递上限进入死信并触发告警；重启后 Task/Attempt/mailbox/死信可恢复；超时预算强制截止；旧任务回填后可继续恢复。详见 `docs/t3-task-envelope.md`。
 - T4 证据账本与完成门禁（`tests/t4-evidence.test.ts`）：只有 Agent 自述时任务/Run 门禁 blocked；平台事实+审批+独立验证通过并可从 Run 追到 Task/Attempt/证据；冲突证据全部保留并阻断；提高来源等级后缺少独立验证被拒；重启后证据与摘要可校验、篡改触发 `evidence_digest_mismatch`；真实执行自动产生 claim/commit/diff/test_output 证据；证据 GET/POST API 可用。详见 `docs/t4-evidence-ledger.md`。
+- T5 治理闭环（`tests/t5-governance.test.ts`）：风险分级可复现并聚合到 Run；高风险无审批不能进入执行（不依赖环境变量）；高风险/临界完成门禁要求审批、产物与独立验证；重试耗尽与租约丢失进入升级链，高风险等待人工、低风险终态；重启后升级等待不丢失；审批超时自动拒绝/升级可配置；补偿有界重试、unknown 保留、崩溃恢复与人工重试/放弃；治理 API 与风险/升级/补偿指标可用；旧库 additive 升级与删表/删列回滚演练通过。详见 `docs/t5-governance.md`。
 - `npm run visual:check`：7 个视图（首页/项目/任务/定时任务 × 1440/375）哈希一致。
 - 真实运行 E2E（Chrome 无头 + Next 生产构建）：
   - D1/D2：项目创建、改名、重绑、目录异常横幅与恢复、删除留存。
@@ -318,7 +329,7 @@ components/          侧栏、Header、输入区、消息流、执行面板、�
 lib/                 领域：projects、folders、conversations、runs、artifacts、attachments、schedules、workspaces、runtime
 tests/               Vitest（领域/API/组件）
 scripts/             seed / reset / smoke / pressure bench
-docs/                编排基线、阶段 4 运营说明、T2 执行隔离、T3 任务信封、T4 证据账本说明
+docs/                编排基线、阶段 4 运营说明、T2 执行隔离、T3 任务信封、T4 证据账本、T5 治理说明
 data/                SQLite 与上传文件（gitignore）
 demo-workspace/      演示项目文件夹（gitignore）
 ```
@@ -328,6 +339,7 @@ demo-workspace/      演示项目文件夹（gitignore）
 - **T2 执行隔离**：工作区是“等价隔离工作区”（独立目录 + 基线提交 + 生命周期 + 显式合并），不是每次 Attempt 一个 git worktree；目录默认在系统临时目录，生产需设 `ATOMS_WORKSPACE_ROOT`。工作区“测试”步骤默认是产物内容校验（非空、≤2MB），不代表每个任务都跑全量测试。详见 `docs/t2-execution-isolation.md`。
 - **T3 任务信封**：失败接管人目前只写 `task.takeover_required` 审计事件，不自动派发接管任务；超时只约束 Agent 调用本身；`ATOMS_MAILBOX_MAX_DELIVERIES` 未接入页面配置。旧任务回填使用确定性默认值，无法还原真实接管责任。详见 `docs/t3-task-envelope.md`。
 - **T4 证据账本**：独立验证依赖调用方声明采集者身份（单账号登录下无法强制权限隔离）；自动采集覆盖工作区产物流程，外部测试/构建/截图需经 API 补录；证据内容上限 32K 字符；历史 Run 不回填，升级前交付需显式补录。详见 `docs/t4-evidence-ledger.md`。
+- **T5 治理**：风险规则基于持久化字段与项目租户，跨租户判定依赖 `run.tenant_id` 与 `project.tenant_id` 一致；高风险审批目前仍为单级人工决策，升级只记录并等待人工，不自动创建接管任务；补偿内置仅处理产物标记 `skipped`，外部副作用需注入 executor，`unknown` 不会自动重试；审批/升级超时依赖调度恢复扫描收敛，默认超时 30 分钟。详见 `docs/t5-governance.md`。
 - **编排阶段 4**：计划版本/重规划、审批门禁、租户配额与成本、补偿、Prometheus 与 W3C trace 已落地；重规划为显式触发（未内建自动重规划），审批为单级人工决策，成本按字符估算，租户隔离目前覆盖 Run 与用量维度（登录仍为单账号）。Prometheus 为抓取端点、未内置 OTLP exporter。生产化人工事项见 `docs/phase4-operations.md`。
 - **恢复边界**：Checkpoint 仍落在任务边界，任务执行中途退出会按租约把 Attempt 记为 `lost` 并重试整项任务，不承诺工具级断点续跑；非幂等外部副作用需按 `side_effect_log` 人工确认。
 - **Agent 引擎**：通过 `lib/llm/` 接入 OpenAI-compatible Chat Completions；Macro 由 LLM 动态拆解并按需求分配任务。未配置 `ATOMS_LLM_API_KEY` / `ATOMS_LLM_BASE_URL` 或规划失败时，降级到 `lib/agents.ts` 的离线规则并在计划中明确标注；离线规则按固定角色顺序拆解，仅用于演示兜底。

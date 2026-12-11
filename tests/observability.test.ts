@@ -141,6 +141,13 @@ describe("orchestration metrics", () => {
         avgDurationMs: 100,
       },
       mailbox: { total: 0, pending: 0, consumed: 0, acknowledged: 0, deadLetter: 0 },
+      governance: {
+        risk: { low: 0, medium: 0, high: 0, critical: 0 },
+        runsAtRisk: 0,
+        escalations: { open: 0, waitingInput: 0, resolved: 0, terminal: 0 },
+        approvals: { pending: 0, approved: 0, rejected: 0, expired: 0, escalated: 0 },
+        compensations: { pending: 0, running: 0, succeeded: 0, failed: 0, unknown: 0, skipped: 0 },
+      },
       events: { live: ALERT_THRESHOLDS.liveEvents + 1, archived: 0 },
       alerts: [],
     };

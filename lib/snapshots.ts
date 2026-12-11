@@ -48,6 +48,17 @@ export function tableExists(db: DB, table: string): boolean {
   return Boolean(row);
 }
 
+/** 回滚演练/旧库兼容：读取前确认列存在，缺失时走确定性默认值。 */
+export function columnExists(db: DB, table: string, column: string): boolean {
+  if (!tableExists(db, table)) return false;
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    return rows.some((row) => row.name === column);
+  } catch {
+    return false;
+  }
+}
+
 function toSnapshot(row: SnapshotRow): RunSnapshot {
   return {
     runId: row.run_id,

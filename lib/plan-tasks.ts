@@ -51,8 +51,8 @@ export function insertPlanTasks(db: DB, input: InsertPlanTasksInput): string[] {
       (id, run_id, title, assignee_key, status, output_md, goal_md, rationale,
        instructions_md, acceptance_md, depends_on, purpose, max_attempts,
        plan_version, requires_approval, expected_artifacts, failure_takeover_key,
-       timeout_ms, sort_order)
-     VALUES (?, ?, ?, ?, 'todo', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       timeout_ms, external_side_effects, sensitive_data, token_budget, sort_order)
+     VALUES (?, ?, ?, ?, 'todo', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   for (const [index, task] of input.tasks.entries()) {
     const id = taskIds[index];
@@ -77,6 +77,9 @@ export function insertPlanTasks(db: DB, input: InsertPlanTasksInput): string[] {
       JSON.stringify(envelope.expectedArtifacts),
       envelope.failureTakeover,
       envelope.budget.timeoutMs,
+      task.externalSideEffects ? 1 : 0,
+      task.sensitiveData ? 1 : 0,
+      task.tokenBudget ?? 0,
       startSortOrder + index + 1,
     );
   }

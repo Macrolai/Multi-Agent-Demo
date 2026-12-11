@@ -102,7 +102,21 @@ import {
 } from "@/lib/decisions";
 import { evaluateTaskPolicy } from "@/lib/policy";
 import {
-  enqueueArtifactCompensations,
+  hasPendingEscalation,
+  listEscalationsForRun,
+  startEscalation,
+  type RunEscalation,
+} from "@/lib/escalation";
+import {
+  refreshRunRisk,
+  refreshTaskRisk,
+  riskRequiresApproval,
+  parseRiskReasons,
+  type RiskLevel,
+  type RiskReason,
+} from "@/lib/risk";
+import {
+  enqueueRunCompensations,
   listCompensationsForRun,
   runCompensations,
   type CompensationAction,
@@ -178,6 +192,9 @@ export interface RunSummary {
   status: RunStatus;
   /** T4：完成门禁的人工验收状态（与执行状态分离）。 */
   acceptanceStatus: RunAcceptanceStatus;
+  /** T5：Run 级风险等级（任务风险聚合 + 跨租户等信号）。 */
+  riskLevel: RiskLevel;
+  riskReasons: RiskReason[];
   cancelRequested: boolean;
   artifactWriteStatus: string | null;
   planSource: string | null;
@@ -212,6 +229,9 @@ export interface RunTask {
   requiresApproval: boolean;
   /** T4：任务完成门禁结果。 */
   acceptanceStatus: TaskAcceptanceStatus;
+  /** T5：任务风险等级与可审计判定原因。 */
+  riskLevel: RiskLevel;
+  riskReasons: RiskReason[];
   /** 阶段 2：DAG 就绪状态。todo 且依赖全部成功时为 true。 */
   ready: boolean;
   /** 尚未满足的前置任务 id，用于页面展示“等待依赖”。 */
@@ -233,6 +253,8 @@ interface RunRow {
   mode: string;
   status: RunStatus;
   acceptance_status: string | null;
+  risk_level?: string | null;
+  risk_reasons_json?: string | null;
   cancel_requested: number;
   artifact_write_status: string | null;
   plan_source: string | null;
@@ -261,6 +283,8 @@ interface TaskRow {
   plan_version: number;
   requires_approval: number;
   acceptance_status: string | null;
+  risk_level?: string | null;
+  risk_reasons_json?: string | null;
   error_class: string | null;
   error_message: string | null;
   sort_order: number;
@@ -280,6 +304,8 @@ export function toRun(row: RunRow): RunSummary {
     mode: row.mode,
     status: row.status,
     acceptanceStatus: (row.acceptance_status ?? "pending") as RunAcceptanceStatus,
+    riskLevel: (row.risk_level ?? "low") as RiskLevel,
+    riskReasons: parseRiskReasons(row.risk_reasons_json),
     cancelRequested: row.cancel_requested === 1,
     artifactWriteStatus: row.artifact_write_status,
     planSource: row.plan_source,
@@ -310,6 +336,8 @@ function toTask(row: TaskRow): RunTask {
     planVersion: row.plan_version,
     requiresApproval: row.requires_approval === 1,
     acceptanceStatus: (row.acceptance_status ?? "pending") as TaskAcceptanceStatus,
+    riskLevel: (row.risk_level ?? "low") as RiskLevel,
+    riskReasons: parseRiskReasons(row.risk_reasons_json),
     errorClass: row.error_class,
     errorMessage: row.error_message,
     ready: row.status === "todo",
@@ -578,6 +606,8 @@ export interface RunDetail extends RunSummary {
   workspaces: TaskWorkspace[];
   /** T4：统一证据账本（只追加，不覆盖）。 */
   evidence: EvidenceRecord[];
+  /** T5：升级链记录（重试耗尽 → 接管 → 人工决策 → 终态）。 */
+  escalations: RunEscalation[];
   context: RunContextView | null;
 }
 
@@ -597,6 +627,7 @@ export function getRunDetail(db: DB, runId: string): RunDetail | null {
     compensations: listCompensationsForRun(db, runId),
     workspaces: listWorkspacesForRun(db, runId),
     evidence: listEvidenceForRun(db, runId),
+    escalations: listEscalationsForRun(db, runId),
     context: getRunContextView(db, runId),
   };
 }
@@ -970,6 +1001,12 @@ async function executeRunBody(
       });
     }
     tasks = listRunTasks(db, runId);
+    refreshRunRisk(db, runId);
+    // T5：人工升级决策未处理时不得重新领取任务；重启后仍还原 waiting_input。
+    if (hasPendingEscalation(db, runId)) {
+      setRunStatus(db, runId, "waiting_input");
+      return getRun(db, runId)!;
+    }
     const savedContext = loadRunContextBundle(db, runId);
     if (savedContext) {
       contextBundle = savedContext;
@@ -1153,6 +1190,7 @@ async function executeRunBody(
     db.prepare("UPDATE run SET plan_version = 1 WHERE id = ?").run(runId);
     initializePlan(db, runId, plan, 1);
     tasks = listRunTasks(db, runId);
+    refreshRunRisk(db, runId);
 
     appendEvent(db, runId, "plan.created", {
       agentKey: "macro",
@@ -1253,6 +1291,13 @@ async function executeRunBody(
       });
     }
     await persistRunArtifacts(db, runId, context?.id ?? null);
+    // T5：取消也走同一补偿账本；未开始的跳过任务通常没有产物，登记是幂等空操作。
+    try {
+      enqueueRunCompensations(db, { runId, reason: "task_cancelled" });
+      await runCompensations(db, runId);
+    } catch (error) {
+      console.error("cancelled run compensation failed", runId, error);
+    }
     setRunStatus(db, runId, "cancelled");
     applyRunAcceptanceGate(db, runId);
     appendEvent(db, runId, "run.cancelled", { payload: { summary, thinking } });
@@ -1294,9 +1339,9 @@ async function executeRunBody(
       });
     }
     await persistRunArtifacts(db, runId, context?.id ?? null);
-    // 阶段 4：失败任务的副作用走补偿账本，避免静默保留半成品。
+    // 阶段 4 / T5：失败任务的副作用走补偿账本，失败/取消/重规划共用同一幂等入口。
     try {
-      enqueueArtifactCompensations(db, { runId, taskId: task.id });
+      enqueueRunCompensations(db, { runId, taskIds: [task.id], reason: "task_failed" });
       await runCompensations(db, runId);
     } catch (error) {
       console.error("run compensation failed", runId, error);
@@ -1406,7 +1451,7 @@ async function executeRunBody(
 
   type TaskOutcome = {
     task: RunTask;
-    status: "done" | "failed" | "cancelled" | "yield" | "waiting";
+    status: "done" | "failed" | "cancelled" | "yield" | "waiting" | "escalated";
     errorCode?: string;
     errorClass?: string;
   };
@@ -1416,6 +1461,8 @@ async function executeRunBody(
       const correlationId = taskCorrelationId(runId, task.id);
       if (getRun(db, runId)?.cancelRequested) return { task, status: "cancelled" };
 
+      // T5：风险分级先于策略与执行；判定结果持久化并进入审计事件。
+      const risk = refreshTaskRisk(db, task.id);
       // 阶段 4：策略门禁。拒绝直接终止任务；需要审批时暂停 Run，等待人工决策。
       const policy = evaluateTaskPolicy(task);
       if (policy.action === "deny") {
@@ -1441,17 +1488,27 @@ async function executeRunBody(
           errorClass: "policy",
         };
       }
+      // T5：高风险任务必须审批；该判断不读取任何“跳过审批”的环境变量。
+      const riskNeedsApproval = Boolean(risk && riskRequiresApproval(risk.level));
       if (
-        policy.action === "approval" &&
+        (policy.action === "approval" || riskNeedsApproval) &&
         !hasApprovedDecision(db, runId, task.id)
       ) {
+        const riskReason = risk?.reasons.map((reason) => reason.message).join("；");
         requestApproval(db, {
           runId,
           taskId: task.id,
           title: task.title,
           agentKey: task.assigneeKey,
-          reason: policy.reason ?? "该任务需要人工审批",
-          payload: { planVersion: task.planVersion, rule: policy.rule },
+          reason: riskNeedsApproval
+            ? `风险等级 ${risk?.level}: ${riskReason}`
+            : policy.reason ?? "该任务需要人工审批",
+          riskLevel: risk?.level ?? null,
+          payload: {
+            planVersion: task.planVersion,
+            rule: riskNeedsApproval ? "risk_level" : policy.rule,
+            riskReasons: risk?.reasons ?? [],
+          },
         });
         return { task, status: "waiting" };
       }
@@ -1493,6 +1550,18 @@ async function executeRunBody(
             correlationId,
             payload: { count: deadLettered, reason: injected.message },
           });
+        }
+        // T5：终态失败进入升级链；高风险任务在此暂停等待人工决策。
+        const escalation = startEscalation(db, {
+          runId,
+          taskId: task.id,
+          attemptId: attempt?.id ?? null,
+          reason: injected.message,
+          errorClass: injected.errorClass,
+          errorCode: injected.code,
+        });
+        if (escalation.requiresHuman) {
+          return { task, status: "escalated" };
         }
         return {
           task,
@@ -1921,6 +1990,7 @@ async function executeRunBody(
             metadata: { acceptanceCriteria: task.acceptanceCriteria },
           });
           applyTaskAcceptanceGate(db, task.id);
+          refreshRunRisk(db, runId);
 
           insertAgentMessage(
             db,
@@ -2038,6 +2108,18 @@ async function executeRunBody(
             payload: { count: deadLettered, reason: classified.message },
           });
         }
+        // T5：重试耗尽进入升级链（重试耗尽 → 接管 → 人工决策/终态）。
+        const escalation = startEscalation(db, {
+          runId,
+          taskId: task.id,
+          attemptId: started.id,
+          reason: classified.message,
+          errorClass: classified.errorClass,
+          errorCode: classified.code,
+        });
+        if (escalation.requiresHuman) {
+          return { task, status: "escalated" };
+        }
         return {
           task,
           status: "failed",
@@ -2096,8 +2178,9 @@ async function executeRunBody(
       .then((outcome) => {
         if (outcome.status === "done") state.set(task.id, "done");
         else if (outcome.status === "cancelled") state.set(task.id, "skipped");
-        else if (outcome.status === "waiting") waitingRef.value = true;
-        else if (outcome.status === "failed") {
+        else if (outcome.status === "waiting" || outcome.status === "escalated") {
+          waitingRef.value = true;
+        } else if (outcome.status === "failed") {
           state.set(task.id, "failed");
           if (!failureRef.value) {
             failureRef.value = {
@@ -2201,6 +2284,7 @@ async function executeRunBody(
   }
   await persistRunArtifacts(db, runId, context?.id ?? null);
   setRunStatus(db, runId, "done");
+  refreshRunRisk(db, runId);
   applyRunAcceptanceGate(db, runId);
   appendEvent(db, runId, "run.completed", { payload: { summary, thinking } });
   db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(

@@ -87,6 +87,36 @@ export function metricsToPrometheus(metrics: OrchestrationMetrics): string {
   family(lines, "atoms_events_archived", "Archived run events", "gauge", [
     { value: metrics.events.archived },
   ]);
+  family(lines, "atoms_tasks_risk", "Tasks by risk level", "gauge", [
+    { labels: { level: "low" }, value: metrics.governance.risk.low },
+    { labels: { level: "medium" }, value: metrics.governance.risk.medium },
+    { labels: { level: "high" }, value: metrics.governance.risk.high },
+    { labels: { level: "critical" }, value: metrics.governance.risk.critical },
+  ]);
+  family(lines, "atoms_runs_at_risk", "Runs at high or critical risk", "gauge", [
+    { value: metrics.governance.runsAtRisk },
+  ]);
+  family(lines, "atoms_escalations", "Escalations by status", "gauge", [
+    { labels: { status: "open" }, value: metrics.governance.escalations.open },
+    { labels: { status: "waiting_input" }, value: metrics.governance.escalations.waitingInput },
+    { labels: { status: "resolved" }, value: metrics.governance.escalations.resolved },
+    { labels: { status: "terminal" }, value: metrics.governance.escalations.terminal },
+  ]);
+  family(lines, "atoms_approvals", "Decisions by state-machine status", "gauge", [
+    { labels: { status: "pending" }, value: metrics.governance.approvals.pending },
+    { labels: { status: "approved" }, value: metrics.governance.approvals.approved },
+    { labels: { status: "rejected" }, value: metrics.governance.approvals.rejected },
+    { labels: { status: "expired" }, value: metrics.governance.approvals.expired },
+    { labels: { status: "escalated" }, value: metrics.governance.approvals.escalated },
+  ]);
+  family(lines, "atoms_compensations", "Compensation actions by status", "gauge", [
+    { labels: { status: "pending" }, value: metrics.governance.compensations.pending },
+    { labels: { status: "running" }, value: metrics.governance.compensations.running },
+    { labels: { status: "succeeded" }, value: metrics.governance.compensations.succeeded },
+    { labels: { status: "failed" }, value: metrics.governance.compensations.failed },
+    { labels: { status: "unknown" }, value: metrics.governance.compensations.unknown },
+    { labels: { status: "skipped" }, value: metrics.governance.compensations.skipped },
+  ]);
   lines.push(
     "# HELP atoms_orchestration_alerts Active orchestration alerts",
     "# TYPE atoms_orchestration_alerts gauge",

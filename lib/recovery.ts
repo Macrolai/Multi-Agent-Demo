@@ -6,7 +6,10 @@ import {
   taskCorrelationId,
   type TaskAttempt,
 } from "@/lib/attempts";
+import { recoverStaleCompensations } from "@/lib/compensation";
 import type { DB } from "@/lib/db";
+import { expireDueApprovals } from "@/lib/decisions";
+import { expireEscalations, startEscalation } from "@/lib/escalation";
 import { deadLetterMessagesForTask } from "@/lib/mailbox";
 import { leaseExpiredFailure } from "@/lib/run-errors";
 import { appendEvent } from "@/lib/run-events";
@@ -16,6 +19,9 @@ import { discardWorkspacesForAttempt } from "@/lib/workspaces";
 export interface SweepResult {
   lost: TaskAttempt[];
   resumed: string[];
+  expiredApprovals: number;
+  expiredEscalations: number;
+  unknownCompensations: number;
 }
 
 /**
@@ -57,16 +63,28 @@ export async function sweepOrchestration(
     });
     if (!result.retry) {
       const deadLettered = deadLetterMessagesForTask(db, current.taskId, failure.message);
-      appendEvent(db, current.runId, "task.failed", {
+      // T5：租约丢失导致重试耗尽也进入同一升级链，不静默丢弃。
+      const escalation = startEscalation(db, {
+        runId: current.runId,
         taskId: current.taskId,
         attemptId: current.id,
-        correlationId: taskCorrelationId(current.runId, current.taskId),
-        payload: {
-          code: failure.code,
-          message: failure.message,
-          error_class: failure.errorClass,
-        },
+        reason: failure.message,
+        errorClass: failure.errorClass,
+        errorCode: failure.code,
+        now,
       });
+      if (!escalation.requiresHuman) {
+        appendEvent(db, current.runId, "task.failed", {
+          taskId: current.taskId,
+          attemptId: current.id,
+          correlationId: taskCorrelationId(current.runId, current.taskId),
+          payload: {
+            code: failure.code,
+            message: failure.message,
+            error_class: failure.errorClass,
+          },
+        });
+      }
       if (deadLettered > 0) {
         appendEvent(db, current.runId, "message.dead_letter", {
           taskId: current.taskId,
@@ -77,6 +95,11 @@ export async function sweepOrchestration(
     }
   }
 
+  // T5：审批/升级超时与中断补偿在同一恢复扫描中收敛，重启后不会无限等待。
+  const expiredApprovals = expireDueApprovals(db, { now }).length;
+  const expiredEscalations = expireEscalations(db, { now }).length;
+  const unknownCompensations = recoverStaleCompensations(db, { now }).length;
+
   const resumed: string[] = [];
   if (options.resume !== false) {
     for (const runId of listResumableRunIds(db, now, options.limit ?? 5)) {
@@ -86,5 +109,5 @@ export async function sweepOrchestration(
       });
     }
   }
-  return { lost, resumed };
+  return { lost, resumed, expiredApprovals, expiredEscalations, unknownCompensations };
 }

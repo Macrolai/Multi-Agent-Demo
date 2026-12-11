@@ -57,6 +57,25 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   // T4：统一证据账本与完成门禁（additive）；历史 Run 保持 pending，不批量回填。
   ensureColumn(db, "run", "acceptance_status", "TEXT NOT NULL DEFAULT 'pending'");
   ensureColumn(db, "task", "acceptance_status", "TEXT NOT NULL DEFAULT 'pending'");
+  // T5：风险分级、审批状态机与补偿重试（additive，旧库自动升级）。
+  ensureColumn(db, "run", "risk_level", "TEXT NOT NULL DEFAULT 'low'");
+  ensureColumn(db, "run", "risk_reasons_json", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "run", "risk_scored_at", "TEXT");
+  ensureColumn(db, "task", "external_side_effects", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "task", "sensitive_data", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "task", "token_budget", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "task", "risk_level", "TEXT NOT NULL DEFAULT 'low'");
+  ensureColumn(db, "task", "risk_reasons_json", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "task", "risk_scored_at", "TEXT");
+  ensureColumn(db, "run_decision", "risk_level", "TEXT");
+  ensureColumn(db, "run_decision", "deadline_at", "TEXT");
+  ensureColumn(db, "run_decision", "decided_basis", "TEXT");
+  ensureColumn(db, "run_decision", "escalation_id", "TEXT");
+  ensureColumn(db, "compensation_action", "attempts", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "compensation_action", "max_attempts", "INTEGER NOT NULL DEFAULT 3");
+  ensureColumn(db, "compensation_action", "next_attempt_at", "TEXT");
+  ensureColumn(db, "compensation_action", "lease_until", "TEXT");
+  ensureColumn(db, "compensation_action", "unknown_reason", "TEXT");
   backfillTaskEnvelopes(db);
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_run_event_attempt ON run_event(attempt_id)",
