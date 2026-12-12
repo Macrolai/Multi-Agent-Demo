@@ -58,11 +58,18 @@ export function createLlmAgentAdapter(options: {
 }): AgentAdapter {
   return {
     async invoke(invocation, hooks = {}) {
+      // 单次模型请求的超时预算跟随任务截止时间，避免大文件生成在固定 120s 处被中断。
+      const remainingMs = invocation.deadlineAt
+        ? new Date(invocation.deadlineAt).getTime() - Date.now()
+        : Number.POSITIVE_INFINITY;
       const streamHooks: LlmStreamHooks = {
         isCancelled: hooks.isCancelled,
         onThinking: hooks.onThinking,
         onDelta: hooks.onDelta,
         sessionId: invocation.conversationId,
+        timeoutMs: Number.isFinite(remainingMs)
+          ? Math.max(1_000, remainingMs - 500)
+          : undefined,
       };
       const reply = await generateWorkerOutput(
         {

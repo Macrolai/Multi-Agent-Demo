@@ -135,4 +135,56 @@ describe("parseFileBlocks", () => {
     const markdown = [`${fence}text file=.gitkeep`, "", fence].join("\n");
     expect(parseFileBlocks(markdown).blocks).toEqual([{ path: ".gitkeep", content: "" }]);
   });
+
+  it("preserves directory, file name, extension and case exactly", () => {
+    const markdown = [
+      `${fence}ts file=src/App.TS`,
+      "export {};",
+      fence,
+      `${fence}json file=config/Data.JSON`,
+      "{}",
+      fence,
+      `${fence}markdown file=docs/README.md`,
+      "# docs",
+      fence,
+      `${fence}text file=Makefile`,
+      "all:",
+      fence,
+    ].join("\n");
+
+    expect(parseFileBlocks(markdown)).toEqual({
+      blocks: [
+        { path: "src/App.TS", content: "export {};" },
+        { path: "config/Data.JSON", content: "{}" },
+        { path: "docs/README.md", content: "# docs" },
+        { path: "Makefile", content: "all:" },
+      ],
+      errors: [],
+    });
+  });
+
+  it("rejects paths with leading or trailing whitespace instead of silently trimming", () => {
+    const markdown = [`${fence}text file=" src/app.ts "`, "x", fence].join("\n");
+    const parsed = parseFileBlocks(markdown);
+    expect(parsed.blocks).toEqual([]);
+    expect(parsed.errors).toHaveLength(1);
+    expect(parsed.errors[0].code).toBe("invalid_path");
+    expect(parsed.errors[0].message).toContain("首尾不能有空白");
+  });
+
+  it("rejects paths that differ only by case as an ambiguous conflict", () => {
+    const markdown = [
+      `${fence}ts file=src/App.ts`,
+      "a",
+      fence,
+      `${fence}ts file=src/app.ts`,
+      "b",
+      fence,
+    ].join("\n");
+
+    const parsed = parseFileBlocks(markdown);
+    expect(parsed.errors).toHaveLength(1);
+    expect(parsed.errors[0].code).toBe("path_conflict");
+    expect(parsed.errors[0].message).toContain("仅大小写不同");
+  });
 });

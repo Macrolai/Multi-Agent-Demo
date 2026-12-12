@@ -430,6 +430,21 @@ function preflightMergePath(root: string, relativePath: string): void {
   let current = root;
   for (let index = 0; index < segments.length; index += 1) {
     current = path.join(current, segments[index]);
+    // 大小写不敏感的文件系统上，仅大小写不同的路径会互相覆盖；视为歧义冲突。
+    let siblings: string[] = [];
+    try {
+      siblings = fs.readdirSync(path.dirname(current));
+    } catch {
+      siblings = [];
+    }
+    const caseVariant = siblings.find(
+      (name) => name.toLowerCase() === segments[index].toLowerCase() && name !== segments[index],
+    );
+    if (caseVariant) {
+      throw new Error(
+        `合并目标存在仅大小写不同的路径：声明 ${segments[index]}，磁盘已有 ${caseVariant}（${relativePath}）`,
+      );
+    }
     let entry: fs.Stats;
     try {
       entry = fs.lstatSync(current);

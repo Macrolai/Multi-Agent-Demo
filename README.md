@@ -213,6 +213,12 @@ ATOMS_LLM_MODEL=deepseek-chat
 - **查询与指标**：`GET /api/runs/[id]/governance` 返回风险、升级、审批状态机、补偿与完成门禁；Run detail 新增 `riskLevel`/`escalations`。`/api/runtime/metrics` 与 Prometheus 新增风险、升级、审批、补偿维度及对应告警。
 - **迁移/回滚**：T5 为 additive（`run_escalation` 表 + 若干列）；旧库启动自动补齐；删除新表/列后核心读取仍可用。详见 `docs/t5-governance.md`。
 
+### D20 会话输出格式化（Markdown / Shell）
+
+- 会话中的 Agent 输出、实时执行区与 Macro 汇总统一走增强后的 Markdown 渲染：新增围栏代码块（支持 Shell/Bash、Markdown、JSON、TypeScript、Python、SQL 等语言标签与横向滚动）、代码复制按钮、链接、斜体、删除线、表格、分割线及一至四级标题。
+- 流式输出中尚未闭合的代码围栏按代码块渲染，避免半截围栏短暂显示为纯文本；代码块内的 Markdown 保持原样，不参与行内解析。
+- 链接只渲染 `http` / `https` / `mailto`，其他协议按纯文本展示；代码复制复用现有 Clipboard 回退逻辑并给出 Toast 反馈。
+
 ### D11 上下文装配与审计（阶段 1）
 
 - 新增统一上下文装配器 `lib/context.ts`：附件与显式引用统一成带版本、来源 id、原始/实际字符数、截断标记的 sections。

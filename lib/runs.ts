@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
   type AgentKey,
   AGENTS,
@@ -148,6 +150,7 @@ import {
   recordWorkspaceTest,
   reviewWorkspace,
   stageWorkspaceFile,
+  workspaceRootDir,
   type TaskWorkspace,
 } from "@/lib/workspaces";
 import {
@@ -717,7 +720,13 @@ async function collectReply(
   let cancelled = false;
   const isCancelled = () => {
     if (!trackCancellation) return false;
-    if (getRun(db, runId)?.cancelRequested) {
+    const currentRun = getRun(db, runId);
+    if (!currentRun) {
+      // Run 被删除（级联删除任务/项目）后不再继续生成，也不再写任何库记录。
+      cancelled = true;
+      return true;
+    }
+    if (currentRun.cancelRequested) {
       cancelled = true;
       return true;
     }
@@ -1460,7 +1469,9 @@ async function executeRunBody(
   const executeTask = async (task: RunTask, index: number): Promise<TaskOutcome> =>
     globalPool.run(async () => {
       const correlationId = taskCorrelationId(runId, task.id);
-      if (getRun(db, runId)?.cancelRequested) return { task, status: "cancelled" };
+      const currentRun = getRun(db, runId);
+      if (!currentRun) return { task, status: "yield" };
+      if (currentRun.cancelRequested) return { task, status: "cancelled" };
 
       // T5：风险分级先于策略与执行；判定结果持久化并进入审计事件。
       const risk = refreshTaskRisk(db, task.id);
@@ -1712,6 +1723,16 @@ async function executeRunBody(
           thrown = error;
         } finally {
           clearInterval(heartbeat);
+        }
+
+        if (!getRun(db, runId)) {
+          // 用户删除任务/项目后 Run 已级联删除：丢弃隔离工作区，停止本任务且不再写库。
+          if (workspace) {
+            discardWorkspace(db, { workspaceId: workspace.id, reason: "run_deleted" });
+            // 工作区记录可能已随 Run 级联删除，按路径兜底清理临时目录。
+            fs.rmSync(workspace.rootPath, { recursive: true, force: true });
+          }
+          return { task, status: "yield" };
         }
 
         if (
@@ -2123,6 +2144,13 @@ async function executeRunBody(
         const classified = reply?.error
           ? classifyErrorMessage(reply.error)
           : classifyError(thrown);
+        if (!getRun(db, runId)) {
+          if (workspace) {
+            discardWorkspace(db, { workspaceId: workspace.id, reason: "run_deleted" });
+            fs.rmSync(workspace.rootPath, { recursive: true, force: true });
+          }
+          return { task, status: "yield" };
+        }
         if (shouldRetry(retryPolicy, classified, started.attemptNo)) {
           if (workspace) {
             discardWorkspace(db, { workspaceId: workspace.id, reason: "retrying" });
@@ -2280,6 +2308,13 @@ async function executeRunBody(
   };
 
   while (true) {
+    if (!getRun(db, runId)) {
+      // Run 已被删除（用户删除任务/项目）：等在途任务退出后直接结束，不再写任何库记录。
+      await Promise.allSettled(inFlight.values());
+      // 工作区记录已随 Run 级联删除，按 Run 目录兜底清理残留临时文件。
+      fs.rmSync(path.join(workspaceRootDir(), runId), { recursive: true, force: true });
+      return run;
+    }
     if (getRun(db, runId)?.cancelRequested) cancelled = true;
     if (!cancelled && !failureRef.value && !waitingRef.value) {
       while (inFlight.size < concurrency.perRun) {

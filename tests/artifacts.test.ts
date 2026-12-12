@@ -9,7 +9,7 @@ import {
   retryArtifact,
   writeArtifact,
 } from "@/lib/artifacts";
-import { createConversation } from "@/lib/conversations";
+import { createConversation, deleteConversation } from "@/lib/conversations";
 import { createDatabase } from "@/lib/db";
 import { listEvidenceForAttempt } from "@/lib/evidence";
 import { parseFileBlocks } from "@/lib/file-blocks";
@@ -463,6 +463,121 @@ describe("artifact persistence", () => {
       .prepare("SELECT status FROM side_effect_log WHERE attempt_id = ? AND kind = 'artifact_write'")
       .get(attempt.id) as { status: string };
     expect(effect.status).toBe("failed");
+  });
+
+  it("fails the run without delivering files when Martin's LLM times out", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    saveLlmSettings(db, {
+      baseUrl: "https://page.example.com/v1",
+      apiKey: "page-key",
+      model: "page-model",
+      maxTokens: 8000,
+    });
+    const started = startRunForConversation(db, conversation.id, "@Martin 把成果写入项目目录");
+    if (!started.ok) throw new Error("start failed");
+
+    const timeoutStreamer: LlmStreamer = {
+      async stream() {
+        throw new Error("timeout");
+      },
+    };
+    const summary: LlmStreamer = {
+      async stream() {
+        return { text: "## 执行汇总\n\n执行失败。", thinking: "", cancelled: false };
+      },
+    };
+
+    await executeRun(db, started.value.run.id, {
+      chunkDelayMs: 0,
+      directAgent: "martin",
+      llmStreamer: timeoutStreamer,
+      summaryStreamer: summary,
+      retryPolicy: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 },
+    });
+
+    const run = getRun(db, started.value.run.id)!;
+    expect(run.status).toBe("failed");
+    expect(run.errorMessage).toBe("timeout");
+    // 模型失败不能伪装成 Martin 产出，也不能落任何文件。
+    expect(listArtifacts(db, projectId).filter((item) => item.agentKey === "martin")).toEqual([]);
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    expect(fs.existsSync(path.join(project.folder_path, "timeout-check.txt"))).toBe(false);
+  });
+
+  it("stops cleanly when the task is deleted while Martin is generating", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    saveLlmSettings(db, {
+      baseUrl: "https://page.example.com/v1",
+      apiKey: "page-key",
+      model: "page-model",
+      maxTokens: 8000,
+    });
+    const started = startRunForConversation(db, conversation.id, "@Martin 把成果写入项目目录");
+    if (!started.ok) throw new Error("start failed");
+
+    const workspaceRoots: string[] = [];
+    const streamer: LlmStreamer = {
+      async stream(_request, hooks) {
+        // 记录本次 Attempt 的隔离目录，删除后应被清理。
+        const rows = db
+          .prepare("SELECT root_path FROM task_workspace WHERE run_id = ?")
+          .all(started.value.run.id) as { root_path: string }[];
+        workspaceRoots.push(...rows.map((row) => row.root_path));
+        // 模拟用户在执行中删除任务：会话级联删除 Run/Task/Attempt。
+        deleteConversation(db, conversation.id);
+        hooks.onDelta?.("partial text");
+        return { text: "## 实现说明\n\n正文", thinking: "", cancelled: false };
+      },
+    };
+
+    await expect(
+      executeRun(db, started.value.run.id, {
+        chunkDelayMs: 0,
+        directAgent: "martin",
+        llmStreamer: streamer,
+      }),
+    ).resolves.toBeTruthy();
+
+    expect(getRun(db, started.value.run.id)).toBeNull();
+    // 计划产物在删除前已落盘；Martin 的产物与文件都不能再写入。
+    expect(listArtifacts(db, projectId).filter((item) => item.agentKey === "martin")).toEqual([]);
+    expect(workspaceRoots.length).toBeGreaterThan(0);
+    expect(workspaceRoots.every((root) => !fs.existsSync(root))).toBe(true);
+  });
+
+  it("retries a retained artifact after its run and conversation are deleted", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    const run = createRun(db, conversation.id, "保留产物重试");
+    const artifact = await writeArtifact(db, {
+      projectId,
+      conversationId: conversation.id,
+      runId: run.id,
+      taskId: null,
+      agentKey: "martin",
+      seq: 1,
+      purpose: "实现说明",
+      contentMd: "## 实现说明\n\n内容",
+    });
+    expect(artifact.status).toBe("written");
+
+    expect(deleteConversation(db, conversation.id).ok).toBe(true);
+    const orphan = getArtifact(db, artifact.id)!;
+    expect(orphan.runId).toBeNull();
+    expect(orphan.conversationId).toBeNull();
+
+    // 以前这里传入空字符串会触发 SQLite 外键错误。
+    const retried = await retryArtifact(db, artifact.id);
+    expect(retried?.status).toBe("written");
+    expect(retried?.runId).toBeNull();
+    expect(retried?.conversationId).toBeNull();
   });
 
   it("fails with folder_unavailable when the project folder disappeared", async () => {

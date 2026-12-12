@@ -7,15 +7,20 @@
  *   ```
  *
  * 只有带 `file=` 的代码块会被交付；普通代码块仍只作为说明展示。
- * 未闭合的 `file=` 围栏、非法路径与平台保留路径都会被显式拒绝，
- * 由调用方把整次交付标记为失败，避免写入半截内容。
+ * 交付严格按声明保真：目录、文件名、扩展名与大小写都不改写；无扩展名保持无扩展名。
+ * 未闭合的 `file=` 围栏、非法/歧义路径与平台保留路径都会被显式拒绝，
+ * 由调用方把整次交付标记为失败，避免写入半截内容或错误文件。
  */
 export interface FileBlock {
   path: string;
   content: string;
 }
 
-export type FileBlockErrorCode = "unclosed_file_block" | "invalid_path" | "reserved_path";
+export type FileBlockErrorCode =
+  | "unclosed_file_block"
+  | "invalid_path"
+  | "reserved_path"
+  | "path_conflict";
 
 export interface FileBlockError {
   code: FileBlockErrorCode;
@@ -43,8 +48,14 @@ function fileDirective(info: string): string | null {
 }
 
 function pathError(raw: string): FileBlockError | null {
-  const value = raw.trim();
-  if (!value) return { code: "invalid_path", message: "文件路径为空" };
+  if (!raw.trim()) return { code: "invalid_path", message: "文件路径为空" };
+  if (raw !== raw.trim()) {
+    return {
+      code: "invalid_path",
+      message: `文件路径首尾不能有空白（声明为 ${JSON.stringify(raw)}）`,
+    };
+  }
+  const value = raw;
   if (value.includes("\0") || value.includes("\\")) {
     return { code: "invalid_path", message: `文件路径不合法：${raw}` };
   }
@@ -78,12 +89,14 @@ function pathIsAbsolute(value: string): boolean {
 }
 
 /**
- * 解析回复中的文件块。同一路径出现多次时以最后一次内容为准。
- * 未闭合的 `file=` 围栏显式报错且不产出该文件，避免把后续正文当成文件内容。
+ * 解析回复中的文件块。完全相同的路径出现多次时以最后一次内容为准（覆盖语义）；
+ * 仅大小写不同的路径视为冲突并报错。未闭合的 `file=` 围栏显式报错且不产出该文件，
+ * 避免把后续正文当成文件内容。
  */
 export function parseFileBlocks(markdown: string): FileBlockParseResult {
   const lines = markdown.split(/\r?\n/);
   const blocks = new Map<string, string>();
+  const declaredPaths = new Map<string, string>();
   const errors: FileBlockError[] = [];
   let index = 0;
 
@@ -121,7 +134,19 @@ export function parseFileBlocks(markdown: string): FileBlockParseResult {
         if (invalid) {
           errors.push({ ...invalid, path: declared });
         } else {
-          blocks.set(declared.trim(), body.join("\n"));
+          const canonical = declared.toLowerCase();
+          const existing = declaredPaths.get(canonical);
+          if (existing && existing !== declared) {
+            errors.push({
+              code: "path_conflict",
+              message: `路径仅大小写不同，无法在大小写不敏感的文件系统上区分：${existing} / ${declared}`,
+              path: declared,
+            });
+          } else {
+            declaredPaths.set(canonical, declared);
+            // 完全相同的路径重复声明时以最后一次内容为准（明确覆盖语义）。
+            blocks.set(declared, body.join("\n"));
+          }
         }
       }
     }

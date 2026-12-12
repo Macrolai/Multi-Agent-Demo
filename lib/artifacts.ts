@@ -10,6 +10,15 @@ import { appendEvent } from "@/lib/run-events";
 
 export type ArtifactStatus = "pending" | "writing" | "written" | "failed" | "skipped";
 
+/** Agent 通过 `file=` 块生成、随产物一并交付到项目目录的单个文件。 */
+export interface ArtifactFileView {
+  /** 与 Agent 声明一致的项目内相对路径。 */
+  path: string;
+  size: number;
+  /** 与产物写入状态一致：written/skipped 视为已交付。 */
+  status: "delivered" | "failed" | "pending";
+}
+
 export interface ArtifactView {
   id: string;
   projectId: string;
@@ -29,6 +38,8 @@ export interface ArtifactView {
   errorMessage: string | null;
   writtenAt: string | null;
   createdAt: string;
+  /** 该产物中声明的全部生成文件，保证会话产出能看到每个交付文件。 */
+  files: ArtifactFileView[];
 }
 
 interface ArtifactRow {
@@ -56,6 +67,20 @@ const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
 const TRANSIENT_CODES = new Set(["EBUSY", "EAGAIN", "EMFILE", "ENFILE"]);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function artifactFiles(contentMd: string, status: ArtifactStatus): ArtifactFileView[] {
+  const fileStatus: ArtifactFileView["status"] =
+    status === "written" || status === "skipped"
+      ? "delivered"
+      : status === "failed"
+        ? "failed"
+        : "pending";
+  return parseFileBlocks(contentMd).blocks.map((block) => ({
+    path: block.path,
+    size: Buffer.byteLength(block.content, "utf8"),
+    status: fileStatus,
+  }));
+}
+
 function toArtifact(row: ArtifactRow): ArtifactView {
   return {
     id: row.id,
@@ -76,6 +101,7 @@ function toArtifact(row: ArtifactRow): ArtifactView {
     errorMessage: row.last_error_message,
     writtenAt: row.written_at,
     createdAt: row.created_at,
+    files: artifactFiles(row.content_md, row.status),
   };
 }
 
@@ -121,17 +147,17 @@ export function artifactFileName(seq: number, agentKey: string, purpose: string)
 }
 
 function frontMatter(input: {
-  runId: string;
+  runId: string | null;
   taskId: string | null;
-  conversationId: string;
+  conversationId: string | null;
   agentKey: string;
   createdAt: string;
 }): string {
   return [
     "---",
-    `run_id: ${input.runId}`,
+    `run_id: ${input.runId ?? ""}`,
     `task_id: ${input.taskId ?? ""}`,
-    `conversation_id: ${input.conversationId}`,
+    `conversation_id: ${input.conversationId ?? ""}`,
     `agent: ${input.agentKey}`,
     `created_at: ${input.createdAt}`,
     "schema: 1",
@@ -142,8 +168,9 @@ function frontMatter(input: {
 
 export interface WriteArtifactInput {
   projectId: string;
-  conversationId: string;
-  runId: string;
+  /** Run/会话/任务被删除后允许为空，产物按“保留产出”语义落到项目。 */
+  conversationId: string | null;
+  runId: string | null;
   taskId: string | null;
   agentKey: AgentKey;
   seq: number;
@@ -263,6 +290,19 @@ function upsertArtifact(
   return getArtifact(db, id)!;
 }
 
+/** 已被删除的父记录在产物里落为 NULL，避免外键错误；项目删除由 project 检查单独处理。 */
+function existingParentId(
+  db: DB,
+  table: "run" | "conversation" | "task",
+  id: string | null,
+): string | null {
+  if (!id) return null;
+  const row = db.prepare(`SELECT 1 AS ok FROM ${table} WHERE id = ?`).get(id) as
+    | { ok: number }
+    | undefined;
+  return row ? id : null;
+}
+
 /** Write one Markdown artifact atomically (plan §6.3), never throwing. */
 export async function writeArtifact(
   db: DB,
@@ -272,20 +312,34 @@ export async function writeArtifact(
     .prepare("SELECT id, folder_path, folder_marker_id, folder_status FROM project WHERE id = ?")
     .get(input.projectId) as ProjectFolderRow | undefined;
 
+  // 任务/项目删除后仍允许保留产物：删除的父记录按 NULL 关联，而不是触发外键错误。
+  const parent: WriteArtifactInput = {
+    ...input,
+    runId: existingParentId(db, "run", input.runId),
+    conversationId: existingParentId(db, "conversation", input.conversationId),
+    taskId: existingParentId(db, "task", input.taskId),
+  };
+
   const purpose = sanitizePurpose(input.purpose);
   const fileName = artifactFileName(input.seq, input.agentKey, purpose);
   const content = input.contentMd;
   const size = Buffer.byteLength(content, "utf8");
   const contentHash = createHash("sha256").update(content).digest("hex");
-  const run = db.prepare("SELECT started_at FROM run WHERE id = ?").get(input.runId) as
-    | { started_at: string | null }
-    | undefined;
+  const run = parent.runId
+    ? (db.prepare("SELECT started_at FROM run WHERE id = ?").get(parent.runId) as
+        | { started_at: string | null }
+        | undefined)
+    : undefined;
   const relativePath =
     input.forcedRelativePath ??
-    path.posix.join("runs", runDirectoryName(run?.started_at ?? null, input.runId), fileName);
+    path.posix.join(
+      "runs",
+      runDirectoryName(run?.started_at ?? null, parent.runId ?? "orphan"),
+      fileName,
+    );
 
   if (!project) {
-    return upsertArtifact(db, input, {
+    return upsertArtifact(db, parent, {
       fileName,
       relativePath,
       contentHash,
@@ -305,7 +359,7 @@ export async function writeArtifact(
   };
 
   if (!content.trim() || size > MAX_CONTENT_BYTES) {
-    return upsertArtifact(db, input, {
+    return upsertArtifact(db, parent, {
       ...base,
       status: "skipped",
       errorCode: "content_invalid",
@@ -321,29 +375,31 @@ export async function writeArtifact(
       nowIso(),
       input.projectId,
     );
-    const failed = upsertArtifact(db, input, {
+    const failed = upsertArtifact(db, parent, {
       ...base,
       status: "failed",
       errorCode: "folder_unavailable",
       errorMessage: "项目文件夹不可用",
       attempts: 0,
     });
-    appendEvent(db, input.runId, "artifact.failed", {
-      agentKey: input.agentKey,
-      taskId: input.taskId,
-      attemptId: input.attemptId ?? null,
-      correlationId: input.correlationId ?? null,
-      payload: { artifact_id: failed.id, relative_path: relativePath, error_code: "folder_unavailable" },
-    });
+    if (parent.runId) {
+      appendEvent(db, parent.runId, "artifact.failed", {
+        agentKey: input.agentKey,
+        taskId: parent.taskId,
+        attemptId: input.attemptId ?? null,
+        correlationId: input.correlationId ?? null,
+        payload: { artifact_id: failed.id, relative_path: relativePath, error_code: "folder_unavailable" },
+      });
+    }
     return failed;
   }
 
   const target = path.join(project.folder_path, relativePath);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const body = `${frontMatter({
-    runId: input.runId,
-    taskId: input.taskId,
-    conversationId: input.conversationId,
+    runId: parent.runId,
+    taskId: parent.taskId,
+    conversationId: parent.conversationId,
     agentKey: input.agentKey,
     createdAt: nowIso(),
   })}${content}\n`;
@@ -358,7 +414,7 @@ export async function writeArtifact(
       fs.writeFileSync(temporary, body, { encoding: "utf8" });
       fs.renameSync(temporary, target);
       if (input.fileDeliveryError) {
-        const failed = upsertArtifact(db, input, {
+        const failed = upsertArtifact(db, parent, {
           ...base,
           status: "failed",
           errorCode: "file_write_failed",
@@ -377,21 +433,23 @@ export async function writeArtifact(
           failed.errorMessage,
           nowIso(),
         );
-        appendEvent(db, input.runId, "artifact.failed", {
-          agentKey: input.agentKey,
-          taskId: input.taskId,
-          attemptId: input.attemptId ?? null,
-          correlationId: input.correlationId ?? null,
-          payload: {
-            artifact_id: failed.id,
-            relative_path: relativePath,
-            error_code: "file_write_failed",
-            message: input.fileDeliveryError,
-          },
-        });
+        if (parent.runId) {
+          appendEvent(db, parent.runId, "artifact.failed", {
+            agentKey: input.agentKey,
+            taskId: parent.taskId,
+            attemptId: input.attemptId ?? null,
+            correlationId: input.correlationId ?? null,
+            payload: {
+              artifact_id: failed.id,
+              relative_path: relativePath,
+              error_code: "file_write_failed",
+              message: input.fileDeliveryError,
+            },
+          });
+        }
         return failed;
       }
-      const written = upsertArtifact(db, input, {
+      const written = upsertArtifact(db, parent, {
         ...base,
         status: "written",
         writtenAt: nowIso(),
@@ -402,13 +460,15 @@ export async function writeArtifact(
           (id, artifact_id, attempt, status, error_code, error_message, duration_ms, created_at)
          VALUES (?, ?, ?, 'success', NULL, NULL, 0, ?)`,
       ).run(`fwl_${randomUUID()}`, written.id, attempts, nowIso());
-      appendEvent(db, input.runId, "artifact.written", {
-        agentKey: input.agentKey,
-        taskId: input.taskId,
-        attemptId: input.attemptId ?? null,
-        correlationId: input.correlationId ?? null,
-        payload: { artifact_id: written.id, relative_path: relativePath, agent_key: input.agentKey },
-      });
+      if (parent.runId) {
+        appendEvent(db, parent.runId, "artifact.written", {
+          agentKey: input.agentKey,
+          taskId: parent.taskId,
+          attemptId: input.attemptId ?? null,
+          correlationId: input.correlationId ?? null,
+          payload: { artifact_id: written.id, relative_path: relativePath, agent_key: input.agentKey },
+        });
+      }
       return written;
     } catch (error) {
       lastError = classifyError(error);
@@ -432,7 +492,7 @@ export async function writeArtifact(
     );
   }
 
-  const failed = upsertArtifact(db, input, {
+  const failed = upsertArtifact(db, parent, {
     ...base,
     status: "failed",
     errorCode: lastError?.code ?? "write_failed",
@@ -455,17 +515,19 @@ export async function writeArtifact(
   } catch {
     // log best effort
   }
-  appendEvent(db, input.runId, "artifact.failed", {
-    agentKey: input.agentKey,
-    taskId: input.taskId,
-    attemptId: input.attemptId ?? null,
-    correlationId: input.correlationId ?? null,
-    payload: {
-      artifact_id: failed.id,
-      relative_path: relativePath,
-      error_code: failed.errorCode,
-    },
-  });
+  if (parent.runId) {
+    appendEvent(db, parent.runId, "artifact.failed", {
+      agentKey: input.agentKey,
+      taskId: parent.taskId,
+      attemptId: input.attemptId ?? null,
+      correlationId: input.correlationId ?? null,
+      payload: {
+        artifact_id: failed.id,
+        relative_path: relativePath,
+        error_code: failed.errorCode,
+      },
+    });
+  }
   return failed;
 }
 
@@ -565,8 +627,8 @@ export async function retryArtifact(db: DB, id: string): Promise<ArtifactView | 
         : null;
   return writeArtifact(db, {
     projectId: artifact.projectId,
-    conversationId: artifact.conversationId ?? "",
-    runId: artifact.runId ?? "",
+    conversationId: artifact.conversationId,
+    runId: artifact.runId,
     taskId: artifact.taskId,
     agentKey: artifact.agentKey as AgentKey,
     seq: artifact.seq,

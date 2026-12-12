@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { CloseIcon } from "@/components/icons";
-import type { ArtifactSummary } from "@/components/artifact-status-line";
+import type { ArtifactFileSummary, ArtifactSummary } from "@/components/artifact-status-line";
 
 interface ArtifactDrawerProps {
   project: { id: string; name: string; folderPath: string } | null;
@@ -28,6 +28,20 @@ function statusLabel(status: ArtifactSummary["status"]): { text: string; classNa
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function fileStatusLabel(status: ArtifactFileSummary["status"]): {
+  text: string;
+  className: string;
+} {
+  switch (status) {
+    case "delivered":
+      return { text: "已交付", className: "text-success" };
+    case "failed":
+      return { text: "未交付", className: "text-danger" };
+    default:
+      return { text: "交付中", className: "text-ink-secondary" };
+  }
 }
 
 export function ArtifactDrawer({ project, open, onClose }: ArtifactDrawerProps) {
@@ -150,13 +164,17 @@ export function ArtifactDrawer({ project, open, onClose }: ArtifactDrawerProps) 
             <div className="space-y-4">
               {[...groups.entries()].map(([runId, group]) => {
                 const failed = group.filter((artifact) => artifact.status === "failed").length;
+                const totalFiles = group.reduce(
+                  (sum, artifact) => sum + 1 + (artifact.files?.length ?? 0),
+                  0,
+                );
                 return (
                   <section key={runId}>
                     <p className="flex items-center justify-between px-2 text-caption text-ink-tertiary">
                       <span>
                         {new Date(group[0].writtenAt ?? new Date().toISOString()).toLocaleString("zh-CN")}
                         {" · "}
-                        {group.length} 个文件
+                        {totalFiles} 个文件
                       </span>
                       <span className={failed > 0 ? "text-danger" : "text-success"}>
                         {failed > 0 ? `${failed} 项失败` : "全部成功"}
@@ -165,31 +183,59 @@ export function ArtifactDrawer({ project, open, onClose }: ArtifactDrawerProps) 
                     <ul className="mt-1">
                       {group.map((artifact) => {
                         const status = statusLabel(artifact.status);
+                        const files = artifact.files ?? [];
                         return (
-                          <li
-                            key={artifact.id}
-                            className="flex min-h-[52px] items-center gap-2 rounded-m px-2 py-1.5 hover:bg-hover"
-                          >
-                            <span aria-hidden className="text-ink-tertiary">📄</span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-small text-ink-primary">
-                                {artifact.fileName}
+                          <li key={artifact.id} className="rounded-m px-2 py-1.5 hover:bg-hover">
+                            <div className="flex min-h-[36px] items-center gap-2">
+                              <span aria-hidden className="text-ink-tertiary">📄</span>
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-small text-ink-primary">
+                                  {artifact.fileName}
+                                </span>
+                                <span className="block truncate text-caption text-ink-tertiary">
+                                  {artifact.agentKey} · {formatSize(artifact.size)} ·{" "}
+                                  <span className={status.className}>{status.text}</span>
+                                  {artifact.errorMessage ? ` · ${artifact.errorMessage}` : ""}
+                                </span>
                               </span>
-                              <span className="block truncate text-caption text-ink-tertiary">
-                                {artifact.agentKey} · {formatSize(artifact.size)} ·{" "}
-                                <span className={status.className}>{status.text}</span>
-                                {artifact.errorMessage ? ` · ${artifact.errorMessage}` : ""}
-                              </span>
-                            </span>
-                            {artifact.status === "failed" ? (
-                              <button
-                                type="button"
-                                onClick={() => void retryOne(artifact.id)}
-                                disabled={busy}
-                                className="shrink-0 rounded-s px-1.5 text-caption text-danger hover:underline disabled:opacity-60"
+                              {artifact.status === "failed" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void retryOne(artifact.id)}
+                                  disabled={busy}
+                                  className="shrink-0 rounded-s px-1.5 text-caption text-danger hover:underline disabled:opacity-60"
+                                >
+                                  重试
+                                </button>
+                              ) : null}
+                            </div>
+                            {files.length > 0 ? (
+                              <ul
+                                aria-label={`${artifact.fileName} 生成文件`}
+                                className="mt-1 space-y-1 border-l border-line-subtle pl-4"
                               >
-                                重试
-                              </button>
+                                {files.map((file) => {
+                                  const fileState = fileStatusLabel(file.status);
+                                  return (
+                                    <li
+                                      key={file.path}
+                                      title={file.path}
+                                      className="flex items-center gap-1.5 text-caption"
+                                    >
+                                      <span aria-hidden className="text-ink-tertiary">📎</span>
+                                      <span className="min-w-0 flex-1 truncate font-mono text-ink-secondary">
+                                        {file.path}
+                                      </span>
+                                      <span className="shrink-0 text-ink-tertiary">
+                                        {formatSize(file.size)}
+                                      </span>
+                                      <span className={`shrink-0 ${fileState.className}`}>
+                                        {fileState.text}
+                                      </span>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
                             ) : null}
                           </li>
                         );

@@ -125,6 +125,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
               relativePath: artifact.relativePath,
               status: artifact.status,
               errorMessage: artifact.errorMessage,
+              files: artifact.files,
             }))}
             footer={
               active && latestRun ? (

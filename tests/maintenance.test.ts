@@ -61,8 +61,8 @@ describe("event archival", () => {
   it("moves expired events to the archive while keeping live and audit reads consistent", () => {
     const db = createDatabase(":memory:");
     const { run } = seedRun(db);
-    const first = appendEvent(db, run.id, "run.started", { payload: { step: 1 } });
-    const second = appendEvent(db, run.id, "plan.created", { payload: { step: 2 } });
+    const first = appendEvent(db, run.id, "run.started", { payload: { step: 1 } })!;
+    const second = appendEvent(db, run.id, "plan.created", { payload: { step: 2 } })!;
     appendEvent(db, run.id, "run.completed", { payload: { step: 3 } });
     db.prepare("UPDATE run_event SET created_at = ? WHERE seq = ?").run(
       new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(),

@@ -208,6 +208,63 @@ describe("T2 isolated task workspaces", () => {
     expect(fs.existsSync(path.join(destination, "outputs"))).toBe(false);
   });
 
+  it("preserves exact file names, extensions and case, and overwrites the same path atomically", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const destination = path.join(root, "destination");
+
+    const first = approvedWorkspace(db, run.id, path.join(root, "ws-names-1"), [
+      ["verify/Config.TS", "export const version = 1;\n"],
+      ["verify/Data.JSON", '{"ok":true}\n'],
+      ["verify/Makefile", "all:\n"],
+    ]);
+    mergeWorkspace(db, { workspaceId: first.id, destinationDir: destination });
+
+    const tsPath = path.join(destination, "verify/Config.TS");
+    expect(path.extname(tsPath)).toBe(".TS");
+    expect(fs.readFileSync(tsPath, "utf8")).toBe("export const version = 1;\n");
+    expect(fs.readdirSync(path.join(destination, "verify")).sort()).toEqual([
+      "Config.TS",
+      "Data.JSON",
+      "Makefile",
+    ]);
+
+    // 同一路径再次合并为原子覆盖：不改名、不产生副本或 .md 扩展名。
+    const second = approvedWorkspace(db, run.id, path.join(root, "ws-names-2"), [
+      ["verify/Config.TS", "export const version = 2;\n"],
+    ]);
+    mergeWorkspace(db, { workspaceId: second.id, destinationDir: destination });
+
+    expect(fs.readFileSync(tsPath, "utf8")).toBe("export const version = 2;\n");
+    expect(fs.readdirSync(path.join(destination, "verify")).sort()).toEqual([
+      "Config.TS",
+      "Data.JSON",
+      "Makefile",
+    ]);
+    expect(
+      fs.readdirSync(path.join(destination, "verify")).some((name) => name.includes(".tmp-")),
+    ).toBe(false);
+  });
+
+  it("rejects a merge that would collide with an existing case-variant path", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const destination = path.join(root, "destination");
+    fs.mkdirSync(path.join(destination, "verify"), { recursive: true });
+    fs.writeFileSync(path.join(destination, "verify/Config.TS"), "original\n", "utf8");
+
+    const workspace = approvedWorkspace(db, run.id, path.join(root, "ws-case"), [
+      ["verify/config.ts", "replacement\n"],
+    ]);
+
+    expect(() =>
+      mergeWorkspace(db, { workspaceId: workspace.id, destinationDir: destination }),
+    ).toThrow(/仅大小写不同/);
+    // 原文件内容与名称保持不变，也没有多出一个小写文件。
+    expect(fs.readFileSync(path.join(destination, "verify/Config.TS"), "utf8")).toBe("original\n");
+    expect(fs.readdirSync(path.join(destination, "verify"))).toEqual(["Config.TS"]);
+  });
+
   it("keeps two agents writing the same file in separate workspaces without overwriting", () => {
     const db = createDatabase(":memory:");
     const { root, run } = setup(db);

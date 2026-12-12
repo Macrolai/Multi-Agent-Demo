@@ -22,6 +22,7 @@ function artifact(overrides: Record<string, unknown>) {
     errorMessage: null,
     size: 2048,
     writtenAt: "2026-12-09T11:40:00Z",
+    files: [],
     ...overrides,
   };
 }
@@ -83,6 +84,31 @@ describe("artifact drawer", () => {
       expect(fetchMock).toHaveBeenCalledWith("/api/artifacts/art_1/retry", { method: "POST" }),
     );
     await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+  });
+
+  it("lists every generated file declared by an artifact", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [
+          artifact({
+            files: [
+              { path: "src/crawl.py", size: 1200, status: "delivered" },
+              { path: "docs/使用说明.md", size: 800, status: "failed" },
+            ],
+          }),
+        ],
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ArtifactDrawer project={PROJECT} open onClose={() => {}} />);
+
+    expect(await screen.findByText("src/crawl.py")).toBeInTheDocument();
+    expect(screen.getByText("docs/使用说明.md")).toBeInTheDocument();
+    expect(screen.getByText("已交付")).toBeInTheDocument();
+    expect(screen.getByText("未交付")).toBeInTheDocument();
+    // 分组计数同时包含产物 Markdown 与它声明的生成文件。
+    expect(screen.getByText(/3 个文件/)).toBeInTheDocument();
   });
 
   it("shows the empty state", async () => {

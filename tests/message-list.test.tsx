@@ -91,6 +91,44 @@ describe("message list", () => {
     expect(screen.getByText("✓ 已保存")).toBeInTheDocument();
   });
 
+  it("shows every generated file on the agent message", () => {
+    render(
+      <MessageList
+        conversationId="conv_1"
+        artifacts={[
+          {
+            id: "art_1",
+            runId: "run_1",
+            taskId: "task_1",
+            agentKey: "mark",
+            seq: 1,
+            fileName: "01-mark-需求说明.md",
+            relativePath: "runs/x/01-mark-需求说明.md",
+            status: "written",
+            errorMessage: null,
+            files: [
+              { path: "src/crawl.py", size: 120, status: "delivered" },
+              { path: "config/defaults.json", size: 40, status: "delivered" },
+            ],
+          },
+        ]}
+        initial={{
+          items: [
+            {
+              ...message("msg_2", "## 需求说明\n\n正文", "agent"),
+              runId: "run_1",
+            },
+          ],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    expect(screen.getByLabelText("src/crawl.py，已交付")).toBeInTheDocument();
+    expect(screen.getByLabelText("config/defaults.json，已交付")).toBeInTheDocument();
+  });
+
   it("renders user and agent messages differently", () => {
     render(
       <MessageList

@@ -26,6 +26,14 @@ interface EventRow {
   created_at: string;
 }
 
+function isForeignKeyViolation(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "SQLITE_CONSTRAINT_FOREIGNKEY";
+}
+
+/**
+ * 追加 Run 事件。Run 被删除（例如用户删除任务/项目触发级联）后，
+ * 执行器不会再产生任何可见事件；此时丢弃事件而不是让外键错误中断执行。
+ */
 export function appendEvent(
   db: DB,
   runId: string,
@@ -37,24 +45,35 @@ export function appendEvent(
     correlationId?: string | null;
     payload?: Record<string, unknown>;
   } = {},
-): RunEventView {
+): RunEventView | null {
   const createdAt = nowIso();
-  const result = db
-    .prepare(
-      `INSERT INTO run_event
-        (run_id, type, agent_key, task_id, attempt_id, correlation_id, payload_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      runId,
-      type,
-      data.agentKey ?? null,
-      data.taskId ?? null,
-      data.attemptId ?? null,
-      data.correlationId ?? null,
-      JSON.stringify(data.payload ?? {}),
-      createdAt,
-    );
+  let result: { lastInsertRowid: number | bigint };
+  try {
+    result = db
+      .prepare(
+        `INSERT INTO run_event
+          (run_id, type, agent_key, task_id, attempt_id, correlation_id, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        runId,
+        type,
+        data.agentKey ?? null,
+        data.taskId ?? null,
+        data.attemptId ?? null,
+        data.correlationId ?? null,
+        JSON.stringify(data.payload ?? {}),
+        createdAt,
+      );
+  } catch (error) {
+    if (
+      isForeignKeyViolation(error) &&
+      !db.prepare("SELECT 1 FROM run WHERE id = ?").get(runId)
+    ) {
+      return null;
+    }
+    throw error;
+  }
   return {
     seq: Number(result.lastInsertRowid),
     runId,
