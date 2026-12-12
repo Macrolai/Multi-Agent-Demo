@@ -15,3 +15,27 @@ CLAUDE.md
 AGENTS.md
 description.md
 artifacts/
+
+# 生成物、运行时数据与交付打包：只保留在本地
+/next-env.d.ts
+/visual-baselines/
+/.agent_context/
+/.quick-create-*
+/.multica-issue-description.md
+/quick-create-description.md
+/赖永宏- AtomsDemo/
+/赖永宏- AtomsDemo.zip
+
+# 线上页面静态快照（机器生成）
+/atoms-*.html
+/atoms-*.xml
+/atoms-*.txt
+/atoms-*.headers
+
+# 已移入交付包的设计文档
+/docs/orchestration-baseline.md
+/docs/phase4-operations.md
+/docs/t2-execution-isolation.md
+/docs/t3-task-envelope.md
+/docs/t4-evidence-ledger.md
+/docs/t5-governance.md
