@@ -129,6 +129,44 @@ describe("message list", () => {
     expect(screen.getByLabelText("config/defaults.json，已交付")).toBeInTheDocument();
   });
 
+  it("shows server-managed output and files for an ordinary conversation", () => {
+    render(
+      <MessageList
+        conversationId="conv_1"
+        artifacts={[
+          {
+            id: "art_cloud",
+            runId: "run_1",
+            taskId: "task_1",
+            agentKey: "mark",
+            seq: 1,
+            fileName: "01-mark-需求说明.md",
+            relativePath: "runs/x/01-mark-需求说明.md",
+            status: "written",
+            errorMessage: null,
+            storage: "cloud",
+            files: [{ path: "cloud-only/crawl.py", size: 120, status: "delivered" }],
+          },
+        ]}
+        initial={{
+          items: [
+            {
+              ...message("msg_2", "## 需求说明\n\n正文", "agent"),
+              runId: "run_1",
+            },
+          ],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("✓ 已保存到云端")).toBeInTheDocument();
+    expect(screen.getByLabelText("cloud-only/crawl.py，已保存")).toBeInTheDocument();
+    // 云端产出不暴露服务端相对路径。
+    expect(screen.queryByText("runs/x/01-mark-需求说明.md")).not.toBeInTheDocument();
+  });
+
   it("renders user and agent messages differently", () => {
     render(
       <MessageList

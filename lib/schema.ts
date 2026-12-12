@@ -526,7 +526,8 @@ CREATE TABLE IF NOT EXISTS conversation_summary (
 
 CREATE TABLE IF NOT EXISTS artifact (
   id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  -- 项目产出必须归属项目并落到本地目录；普通会话没有项目，project_id 为空，仅由服务端持久化。
+  project_id TEXT REFERENCES project(id) ON DELETE CASCADE,
   conversation_id TEXT REFERENCES conversation(id) ON DELETE SET NULL,
   run_id TEXT REFERENCES run(id) ON DELETE SET NULL,
   task_id TEXT REFERENCES task(id) ON DELETE SET NULL,
@@ -546,6 +547,8 @@ CREATE TABLE IF NOT EXISTS artifact (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_path ON artifact(project_id, relative_path);
+-- 普通会话产出没有项目归属，按服务端路径保证幂等覆盖。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_cloud_path ON artifact(relative_path) WHERE project_id IS NULL;
 
 CREATE TABLE IF NOT EXISTS file_write_log (
   id TEXT PRIMARY KEY,

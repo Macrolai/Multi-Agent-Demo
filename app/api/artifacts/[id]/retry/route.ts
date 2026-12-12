@@ -13,6 +13,7 @@ export async function POST(
   const db = getDb();
   const artifact = await retryArtifact(db, id);
   if (!artifact) return fail("artifact_not_found", "产出不存在", 404);
-  rebuildProjectReadme(db, artifact.projectId);
+  // 普通会话产出存于服务端，没有项目 README 需要重建。
+  if (artifact.projectId) rebuildProjectReadme(db, artifact.projectId);
   return ok(artifact);
 }

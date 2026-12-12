@@ -19,6 +19,8 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(SCHEMA_SQL);
+  // 存储边界：项目产出落本地目录；普通会话产出没有项目，仅由服务端持久化。
+  ensureCloudArtifactTable(db);
   ensureColumn(db, "schedule", "at_time", "TEXT");
   ensureColumn(db, "message", "thinking_md", "TEXT");
   ensureColumn(db, "message", "reply_to_message_id", "TEXT");
@@ -111,6 +113,62 @@ function ensureColumn(db: DB, table: string, column: string, type: string): void
   const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
   if (!columns.some((item) => item.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+}
+
+/**
+ * 旧库的 artifact.project_id 为 NOT NULL，普通会话无法持久化产出。
+ * SQLite 不能直接放宽约束，按 12 步迁移重建表；关闭外键以保留 file_write_log 关联。
+ */
+function ensureCloudArtifactTable(db: DB): void {
+  const columns = db.prepare("PRAGMA table_info(artifact)").all() as {
+    name: string;
+    notnull: number;
+  }[];
+  const projectId = columns.find((column) => column.name === "project_id");
+  if (!projectId || projectId.notnull === 0) return;
+
+  db.pragma("foreign_keys = OFF");
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE artifact_cloud_migration (
+          id TEXT PRIMARY KEY,
+          project_id TEXT REFERENCES project(id) ON DELETE CASCADE,
+          conversation_id TEXT REFERENCES conversation(id) ON DELETE SET NULL,
+          run_id TEXT REFERENCES run(id) ON DELETE SET NULL,
+          task_id TEXT REFERENCES task(id) ON DELETE SET NULL,
+          agent_key TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          file_name TEXT NOT NULL,
+          relative_path TEXT NOT NULL,
+          content_md TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          size INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error_code TEXT,
+          last_error_message TEXT,
+          written_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO artifact_cloud_migration
+          (id, project_id, conversation_id, run_id, task_id, agent_key, seq, file_name,
+           relative_path, content_md, content_hash, size, status, attempts,
+           last_error_code, last_error_message, written_at, created_at)
+        SELECT id, project_id, conversation_id, run_id, task_id, agent_key, seq, file_name,
+               relative_path, content_md, content_hash, size, status, attempts,
+               last_error_code, last_error_message, written_at, created_at
+        FROM artifact;
+        DROP TABLE artifact;
+        ALTER TABLE artifact_cloud_migration RENAME TO artifact;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_path ON artifact(project_id, relative_path);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_cloud_path
+          ON artifact(relative_path) WHERE project_id IS NULL;
+      `);
+    })();
+  } finally {
+    db.pragma("foreign_keys = ON");
   }
 }
 

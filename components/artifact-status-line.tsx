@@ -20,22 +20,39 @@ export interface ArtifactSummary {
   relativePath: string;
   status: "pending" | "writing" | "written" | "failed" | "skipped";
   errorMessage: string | null;
+  /** project：落项目本地目录；cloud：普通会话产出，仅由服务端持久化。 */
+  storage?: "project" | "cloud";
   files?: ArtifactFileSummary[];
 }
 
-const FILE_STATUS = {
-  delivered: { label: "已交付", className: "text-success" },
-  failed: { label: "未交付", className: "text-danger" },
-  pending: { label: "交付中", className: "text-ink-tertiary" },
-} as const;
+function fileState(
+  file: ArtifactFileSummary,
+  storage: ArtifactSummary["storage"],
+): { label: string; className: string } {
+  const cloud = storage === "cloud";
+  switch (file.status) {
+    case "delivered":
+      return { label: cloud ? "已保存" : "已交付", className: "text-success" };
+    case "failed":
+      return { label: cloud ? "未保存" : "未交付", className: "text-danger" };
+    default:
+      return { label: cloud ? "保存中" : "交付中", className: "text-ink-tertiary" };
+  }
+}
 
-/** 逐个展示 Agent 通过 file= 块生成并交付到项目目录的文件。 */
-function DeliveredFiles({ files }: { files?: ArtifactFileSummary[] }) {
+/** 逐个展示 Agent 通过 file= 块生成的文件：项目产出已写盘，普通会话产出存于服务端。 */
+function DeliveredFiles({
+  files,
+  storage,
+}: {
+  files?: ArtifactFileSummary[];
+  storage?: ArtifactSummary["storage"];
+}) {
   if (!files || files.length === 0) return null;
   return (
     <ul aria-label="生成文件" className="mt-1 flex flex-wrap gap-1.5">
       {files.map((file) => {
-        const state = FILE_STATUS[file.status];
+        const state = fileState(file, storage);
         return (
           <li
             key={file.path}
@@ -79,15 +96,22 @@ export function ArtifactStatusLine({ artifact }: { artifact: ArtifactSummary }) 
       </p>
     );
   } else if (artifact.status === "written") {
-    statusLine = (
-      <p className="flex min-w-0 items-center gap-1.5 text-caption text-success">
-        <span aria-hidden>📄</span>
-        <span className="truncate font-mono text-ink-secondary" title={artifact.relativePath}>
-          {artifact.relativePath}
-        </span>
-        <span className="shrink-0">✓ 已保存</span>
-      </p>
-    );
+    statusLine =
+      artifact.storage === "cloud" ? (
+        <p className="flex min-w-0 items-center gap-1.5 text-caption text-success">
+          <span aria-hidden>☁</span>
+          <span className="truncate text-ink-secondary">{artifact.fileName}</span>
+          <span className="shrink-0">✓ 已保存到云端</span>
+        </p>
+      ) : (
+        <p className="flex min-w-0 items-center gap-1.5 text-caption text-success">
+          <span aria-hidden>📄</span>
+          <span className="truncate font-mono text-ink-secondary" title={artifact.relativePath}>
+            {artifact.relativePath}
+          </span>
+          <span className="shrink-0">✓ 已保存</span>
+        </p>
+      );
   } else if (artifact.status === "failed") {
     statusLine = (
       <p className="flex items-center gap-2 text-caption text-danger">
@@ -117,7 +141,7 @@ export function ArtifactStatusLine({ artifact }: { artifact: ArtifactSummary }) 
   return (
     <div className="mt-2">
       {statusLine}
-      <DeliveredFiles files={artifact.files} />
+      <DeliveredFiles files={artifact.files} storage={artifact.storage} />
     </div>
   );
 }

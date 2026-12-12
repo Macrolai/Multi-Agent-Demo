@@ -427,9 +427,9 @@ async function persistRunArtifacts(
   runId: string,
   projectId: string | null,
 ): Promise<void> {
-  if (!projectId) return;
+  // 普通会话没有项目目录，但产出同样由服务端持久化并需要汇总写入状态。
   finalizeRunArtifactStatus(db, runId);
-  rebuildProjectReadme(db, projectId);
+  if (projectId) rebuildProjectReadme(db, projectId);
 }
 
 export interface StartRunResult {
@@ -1228,7 +1228,7 @@ async function executeRunBody(
       payload: { source: plan.source, taskCount: tasks.length },
     });
 
-    if (context?.id) {
+    {
       const planMarkdown = [
         "## 计划",
         "",
@@ -1248,7 +1248,7 @@ async function executeRunBody(
         }),
       ].join("\n");
       await writeArtifact(db, {
-        projectId: context.id,
+        projectId: context?.id ?? null,
         conversationId: run.conversationId,
         runId,
         taskId: null,
@@ -1288,18 +1288,16 @@ async function executeRunBody(
       contextBundle.renderedText,
     );
     insertAgentMessage(db, run.conversationId, runId, "macro", summary, thinking);
-    if (context?.id) {
-      await writeArtifact(db, {
-        projectId: context.id,
-        conversationId: run.conversationId,
-        runId,
-        taskId: null,
-        agentKey: "macro",
-        seq: 99,
-        purpose: "汇总",
-        contentMd: summary,
-      });
-    }
+    await writeArtifact(db, {
+      projectId: context?.id ?? null,
+      conversationId: run.conversationId,
+      runId,
+      taskId: null,
+      agentKey: "macro",
+      seq: 99,
+      purpose: "汇总",
+      contentMd: summary,
+    });
     await persistRunArtifacts(db, runId, context?.id ?? null);
     // T5：取消也走同一补偿账本；未开始的跳过任务通常没有产物，登记是幂等空操作。
     try {
@@ -1336,18 +1334,16 @@ async function executeRunBody(
       contextBundle.renderedText,
     );
     insertAgentMessage(db, run.conversationId, runId, "macro", summary, thinking);
-    if (context?.id) {
-      await writeArtifact(db, {
-        projectId: context.id,
-        conversationId: run.conversationId,
-        runId,
-        taskId: null,
-        agentKey: "macro",
-        seq: 99,
-        purpose: "汇总",
-        contentMd: summary,
-      });
-    }
+    await writeArtifact(db, {
+      projectId: context?.id ?? null,
+      conversationId: run.conversationId,
+      runId,
+      taskId: null,
+      agentKey: "macro",
+      seq: 99,
+      purpose: "汇总",
+      contentMd: summary,
+    });
     await persistRunArtifacts(db, runId, context?.id ?? null);
     // 阶段 4 / T5：失败任务的副作用走补偿账本，失败/取消/重规划共用同一幂等入口。
     try {
@@ -1872,37 +1868,35 @@ async function executeRunBody(
             fileDeliveryError = "隔离工作区不可用，文件未交付";
           }
 
-          if (context?.id) {
-            const effect = beginSideEffect(db, {
-              runId,
-              taskId: task.id,
-              attemptId: started.id,
-              kind: "artifact_write",
-              idempotencyKey: `${correlationId}:artifact:${task.purpose ?? task.title}`,
-              target: task.purpose ?? task.title,
-              detail: { contentHash: digestText(reply.text) },
-            });
-            artifactEffectId = effect.id;
-            const written = await writeArtifact(db, {
-              projectId: context.id,
-              conversationId: run.conversationId,
-              runId,
-              taskId: task.id,
-              agentKey: task.assigneeKey,
-              seq: index + 1,
-              purpose: task.purpose ?? task.title,
-              contentMd: reply.text,
-              attemptId: started.id,
-              correlationId,
-              fileDeliveryError,
-            });
-            artifact = {
-              id: written.id,
-              relativePath: written.relativePath,
-              contentHash: written.contentHash,
-            };
-            artifactWritten = written.status === "written" || written.status === "skipped";
-          }
+          const effect = beginSideEffect(db, {
+            runId,
+            taskId: task.id,
+            attemptId: started.id,
+            kind: "artifact_write",
+            idempotencyKey: `${correlationId}:artifact:${task.purpose ?? task.title}`,
+            target: task.purpose ?? task.title,
+            detail: { contentHash: digestText(reply.text) },
+          });
+          artifactEffectId = effect.id;
+          const written = await writeArtifact(db, {
+            projectId: context?.id ?? null,
+            conversationId: run.conversationId,
+            runId,
+            taskId: task.id,
+            agentKey: task.assigneeKey,
+            seq: index + 1,
+            purpose: task.purpose ?? task.title,
+            contentMd: reply.text,
+            attemptId: started.id,
+            correlationId,
+            fileDeliveryError,
+          });
+          artifact = {
+            id: written.id,
+            relativePath: written.relativePath,
+            contentHash: written.contentHash,
+          };
+          artifactWritten = written.status === "written" || written.status === "skipped";
           // T4：先记录平台事实证据，再完成 Attempt；进程在此前后重启都不会丢失证据关联。
           if (workspaceEvidence) {
             const evidenceBase = {
@@ -2383,18 +2377,16 @@ async function executeRunBody(
     agentKey: "macro",
     payload: { text: summary, thinking },
   });
-  if (context?.id) {
-    await writeArtifact(db, {
-      projectId: context.id,
-      conversationId: run.conversationId,
-      runId,
-      taskId: null,
-      agentKey: "macro",
-      seq: 99,
-      purpose: "汇总",
-      contentMd: summary,
-    });
-  }
+  await writeArtifact(db, {
+    projectId: context?.id ?? null,
+    conversationId: run.conversationId,
+    runId,
+    taskId: null,
+    agentKey: "macro",
+    seq: 99,
+    purpose: "汇总",
+    contentMd: summary,
+  });
   await persistRunArtifacts(db, runId, context?.id ?? null);
   setRunStatus(db, runId, "done");
   refreshRunRisk(db, runId);

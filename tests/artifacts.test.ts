@@ -5,6 +5,7 @@ import {
   finalizeRunArtifactStatus,
   getArtifact,
   listArtifacts,
+  listConversationArtifacts,
   rebuildProjectReadme,
   retryArtifact,
   writeArtifact,
@@ -105,7 +106,7 @@ describe("artifact persistence", () => {
     expect(root).toBeTruthy();
   });
 
-  it("does not write artifacts for tasks without a project", async () => {
+  it("persists artifacts server-side for conversations without a project", async () => {
     const db = createDatabase(":memory:");
     const { conversation } = setup(db, false);
     const started = startRunForConversation(
@@ -119,7 +120,13 @@ describe("artifact persistence", () => {
 
     const run = getRun(db, started.value.run.id)!;
     expect(run.status).toBe("done");
-    expect(run.artifactWriteStatus).toBeNull();
+    expect(run.artifactWriteStatus).toBe("all_written");
+    // 普通会话没有项目目录：产出只由服务端持久化，项目索引保持为空。
+    const cloud = listConversationArtifacts(db, conversation.id);
+    expect(cloud.length).toBeGreaterThanOrEqual(3);
+    expect(cloud.every((artifact) => artifact.projectId === null)).toBe(true);
+    expect(cloud.every((artifact) => artifact.storage === "cloud")).toBe(true);
+    expect(cloud.every((artifact) => artifact.status === "written")).toBe(true);
     expect(listArtifacts(db, "prj_none")).toEqual([]);
   });
 

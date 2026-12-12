@@ -21,7 +21,9 @@ export interface ArtifactFileView {
 
 export interface ArtifactView {
   id: string;
-  projectId: string;
+  /** 项目产出归属项目并落本地目录；普通会话产出为空，仅由服务端持久化。 */
+  projectId: string | null;
+  storage: "project" | "cloud";
   conversationId: string | null;
   runId: string | null;
   taskId: string | null;
@@ -85,6 +87,7 @@ function toArtifact(row: ArtifactRow): ArtifactView {
   return {
     id: row.id,
     projectId: row.project_id,
+    storage: row.project_id ? "project" : "cloud",
     conversationId: row.conversation_id,
     runId: row.run_id,
     taskId: row.task_id,
@@ -167,7 +170,8 @@ function frontMatter(input: {
 }
 
 export interface WriteArtifactInput {
-  projectId: string;
+  /** 为空表示普通会话：产出只写入服务端数据库，不触碰任何项目目录。 */
+  projectId: string | null;
   /** Run/会话/任务被删除后允许为空，产物按“保留产出”语义落到项目。 */
   conversationId: string | null;
   runId: string | null;
@@ -228,9 +232,14 @@ function upsertArtifact(
     attempts: number;
   },
 ): ArtifactView {
-  const existing = db
-    .prepare("SELECT id FROM artifact WHERE project_id = ? AND relative_path = ?")
-    .get(input.projectId, fields.relativePath) as { id: string } | undefined;
+  // 普通会话产出的 project_id 为 NULL，SQL 的 `= NULL` 永远不匹配，需单独按云端路径查找。
+  const existing = input.projectId
+    ? (db
+        .prepare("SELECT id FROM artifact WHERE project_id = ? AND relative_path = ?")
+        .get(input.projectId, fields.relativePath) as { id: string } | undefined)
+    : (db
+        .prepare("SELECT id FROM artifact WHERE project_id IS NULL AND relative_path = ?")
+        .get(fields.relativePath) as { id: string } | undefined);
   const now = nowIso();
 
   if (existing) {
@@ -308,10 +317,6 @@ export async function writeArtifact(
   db: DB,
   input: WriteArtifactInput,
 ): Promise<ArtifactView> {
-  const project = db
-    .prepare("SELECT id, folder_path, folder_marker_id, folder_status FROM project WHERE id = ?")
-    .get(input.projectId) as ProjectFolderRow | undefined;
-
   // 任务/项目删除后仍允许保留产物：删除的父记录按 NULL 关联，而不是触发外键错误。
   const parent: WriteArtifactInput = {
     ...input,
@@ -338,19 +343,6 @@ export async function writeArtifact(
       fileName,
     );
 
-  if (!project) {
-    return upsertArtifact(db, parent, {
-      fileName,
-      relativePath,
-      contentHash,
-      size,
-      status: "failed",
-      errorCode: "project_not_found",
-      errorMessage: "项目不存在",
-      attempts: 0,
-    });
-  }
-
   const base = {
     fileName: path.basename(relativePath),
     relativePath,
@@ -364,6 +356,44 @@ export async function writeArtifact(
       status: "skipped",
       errorCode: "content_invalid",
       errorMessage: !content.trim() ? "内容为空" : "内容超过 2MB",
+      attempts: 0,
+    });
+  }
+
+  // 普通会话没有项目目录：产出只写入服务端数据库，由服务端持久化与管理。
+  if (!input.projectId) {
+    const stored = upsertArtifact(db, parent, {
+      ...base,
+      status: "written",
+      writtenAt: nowIso(),
+      attempts: 0,
+    });
+    if (parent.runId) {
+      appendEvent(db, parent.runId, "artifact.written", {
+        agentKey: input.agentKey,
+        taskId: parent.taskId,
+        attemptId: input.attemptId ?? null,
+        correlationId: input.correlationId ?? null,
+        payload: {
+          artifact_id: stored.id,
+          relative_path: relativePath,
+          agent_key: input.agentKey,
+          storage: "cloud",
+        },
+      });
+    }
+    return stored;
+  }
+
+  const project = db
+    .prepare("SELECT id, folder_path, folder_marker_id, folder_status FROM project WHERE id = ?")
+    .get(input.projectId) as ProjectFolderRow | undefined;
+  if (!project) {
+    return upsertArtifact(db, parent, {
+      ...base,
+      status: "failed",
+      errorCode: "project_not_found",
+      errorMessage: "项目不存在",
       attempts: 0,
     });
   }
@@ -617,14 +647,16 @@ export async function retryArtifact(db: DB, id: string): Promise<ArtifactView | 
   const artifact = getArtifact(db, id);
   if (!artifact) return null;
   const purpose = artifact.fileName.replace(/^\d+-[a-z]+-/, "").replace(/\.md$/, "");
-  // 重试只重写 Markdown，无法重新进入工作区审查/合并；包含文件交付的产物不能因此谎报成功。
+  // 云端产物没有项目目录，重试只需重新持久化；项目产物包含文件交付时不能绕过工作区。
   const delivery = parseFileBlocks(artifact.contentMd);
   const fileDeliveryError =
-    delivery.errors.length > 0
-      ? `文件交付未通过校验：${delivery.errors[0].message}`
-      : delivery.blocks.length > 0
-        ? "产物包含文件交付，需重新执行任务以完成工作区审查与合并"
-        : null;
+    artifact.projectId === null
+      ? null
+      : delivery.errors.length > 0
+        ? `文件交付未通过校验：${delivery.errors[0].message}`
+        : delivery.blocks.length > 0
+          ? "产物包含文件交付，需重新执行任务以完成工作区审查与合并"
+          : null;
   return writeArtifact(db, {
     projectId: artifact.projectId,
     conversationId: artifact.conversationId,

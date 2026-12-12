@@ -45,7 +45,8 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
     latestRun?.status === "running" ||
     latestRun?.status === "waiting_input";
   const page = listRecentMessages(db, id, { limit: 10 });
-  const artifacts = project ? listConversationArtifacts(db, id) : [];
+  // 普通会话没有项目抽屉，但产出由服务端持久化，消息卡片仍需逐文件展示。
+  const artifacts = listConversationArtifacts(db, id);
   const failedArtifacts = latestRun
     ? artifacts.filter(
         (artifact) => artifact.runId === latestRun.id && artifact.status === "failed",
@@ -125,6 +126,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
               relativePath: artifact.relativePath,
               status: artifact.status,
               errorMessage: artifact.errorMessage,
+              storage: artifact.storage,
               files: artifact.files,
             }))}
             footer={
