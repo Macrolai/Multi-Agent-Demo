@@ -1,0 +1,30 @@
+name: atoms-public-edge
+
+services:
+  caddy:
+    image: docker.m.daocloud.io/library/caddy:2.10.2-alpine
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - edge
+
+  tunnel:
+    image: docker.m.daocloud.io/cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --url
+      - http://caddy:8080
+    environment:
+      TUNNEL_TRANSPORT_PROTOCOL: http2
+    depends_on:
+      - caddy
+    networks:
+      - edge
+
+networks:
+  edge:

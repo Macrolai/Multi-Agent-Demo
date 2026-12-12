@@ -138,6 +138,7 @@ import {
   type RunAcceptanceStatus,
   type TaskAcceptanceStatus,
 } from "@/lib/evidence";
+import { parseFileBlocks, type FileBlockParseResult } from "@/lib/file-blocks";
 import {
   commitWorkspace,
   createTaskWorkspace,
@@ -1756,6 +1757,7 @@ async function executeRunBody(
           }
           let artifact: { id: string; relativePath: string; contentHash: string } | null = null;
           let artifactWritten = false;
+          let artifactEffectId: string | null = null;
           // T4：记录工作区的基线提交、diff 与测试事实，作为 platform_fact 证据。
           let workspaceEvidence: {
             workspaceId: string;
@@ -1767,6 +1769,15 @@ async function executeRunBody(
             testStatus: string;
           } | null = null;
 
+          // 文件交付：先解析校验，再暂存到 Attempt 工作区；只有审查通过并合并后才落到项目目录。
+          const delivery: FileBlockParseResult = context?.id
+            ? parseFileBlocks(reply.text)
+            : { blocks: [], errors: [] };
+          let fileDeliveryError: string | null =
+            delivery.errors.length > 0
+              ? `文件交付未通过校验：${delivery.errors[0].message}`
+              : null;
+
           // T2：完成流程的“产出提交 → 生成 diff → 执行测试 → 审查”，合并留到 Attempt 成功后。
           if (workspace) {
             try {
@@ -1776,6 +1787,18 @@ async function executeRunBody(
                 workspaceOutputPath(index, task.assigneeKey, task.id),
                 reply.text,
               );
+              if (delivery.errors.length === 0 && delivery.blocks.length > 0) {
+                try {
+                  for (const block of delivery.blocks) {
+                    stageWorkspaceFile(db, workspace.id, block.path, block.content);
+                  }
+                } catch (error) {
+                  fileDeliveryError = `文件交付暂存失败：${
+                    error instanceof Error ? error.message : String(error)
+                  }`;
+                  throw error;
+                }
+              }
               const committed = commitWorkspace(db, workspace.id);
               const bytes = Buffer.byteLength(reply.text, "utf8");
               const contentValid = reply.text.trim().length > 0 && bytes <= 2 * 1024 * 1024;
@@ -1823,6 +1846,11 @@ async function executeRunBody(
             }
           }
 
+          if (!workspace && delivery.blocks.length > 0 && !fileDeliveryError) {
+            // 没有隔离工作区就没有审查/合并步骤，宁可不交付也不绕过 T2 直接落盘。
+            fileDeliveryError = "隔离工作区不可用，文件未交付";
+          }
+
           if (context?.id) {
             const effect = beginSideEffect(db, {
               runId,
@@ -1833,6 +1861,7 @@ async function executeRunBody(
               target: task.purpose ?? task.title,
               detail: { contentHash: digestText(reply.text) },
             });
+            artifactEffectId = effect.id;
             const written = await writeArtifact(db, {
               projectId: context.id,
               conversationId: run.conversationId,
@@ -1844,6 +1873,7 @@ async function executeRunBody(
               contentMd: reply.text,
               attemptId: started.id,
               correlationId,
+              fileDeliveryError,
             });
             artifact = {
               id: written.id,
@@ -1851,11 +1881,6 @@ async function executeRunBody(
               contentHash: written.contentHash,
             };
             artifactWritten = written.status === "written" || written.status === "skipped";
-            finishSideEffect(db, {
-              id: effect.id,
-              status: "succeeded",
-              detail: { contentHash: digestText(reply.text) },
-            });
           }
           // T4：先记录平台事实证据，再完成 Attempt；进程在此前后重启都不会丢失证据关联。
           if (workspaceEvidence) {
@@ -1904,27 +1929,6 @@ async function executeRunBody(
               metadata: { workspaceId: workspaceEvidence.workspaceId },
             });
           }
-          if (artifact) {
-            recordEvidence(db, {
-              runId,
-              taskId: task.id,
-              attemptId: started.id,
-              kind: "artifact",
-              sourceLevel: "platform_fact",
-              result: artifactWritten ? "passed" : "failed",
-              collector: started.workerId,
-              summary: `交付产物写入：${task.purpose ?? task.title}`,
-              content: reply.text,
-              uri: artifact.relativePath,
-              correlationId,
-              evidenceKey: `${started.id}:artifact`,
-              metadata: {
-                artifactId: artifact.id,
-                relativePath: artifact.relativePath,
-                artifactContentHash: artifact.contentHash,
-              },            });
-          }
-
           const completedAtomically = completeTaskAttempt(db, {
             attemptId: started.id,
             fencingToken: started.fencingToken,
@@ -1932,6 +1936,13 @@ async function executeRunBody(
             purpose: task.purpose,
           });
           if (!completedAtomically) {
+            if (artifactEffectId) {
+              finishSideEffect(db, {
+                id: artifactEffectId,
+                status: "unknown",
+                detail: { contentHash: digestText(reply.text), reason: "fenced" },
+              });
+            }
             if (workspace) {
               discardWorkspace(db, { workspaceId: workspace.id, reason: "fenced" });
             }
@@ -1948,7 +1959,12 @@ async function executeRunBody(
           if (workspace) {
             try {
               if (!context?.id || artifactWritten) {
-                mergeWorkspace(db, { workspaceId: workspace.id });
+                mergeWorkspace(db, {
+                  workspaceId: workspace.id,
+                  destinationDir: context?.id ? context.folderPath : undefined,
+                  // outputs/ 是回复 Markdown 的暂存区；项目目录只接收 Agent 声明的交付文件。
+                  excludePrefixes: context?.id ? ["outputs/"] : undefined,
+                });
                 appendEvent(db, runId, "workspace.merged", {
                   agentKey: task.assigneeKey,
                   taskId: task.id,
@@ -1971,7 +1987,69 @@ async function executeRunBody(
               }
             } catch (error) {
               console.error("task workspace merge failed", workspace.id, error);
+              // 合并失败意味着声明的文件没有落到项目目录：产物必须显式失败，不能谎报成功。
+              if (artifact) {
+                const message = `文件交付合并失败：${
+                  error instanceof Error ? error.message : String(error)
+                }`;
+                db.prepare(
+                  "UPDATE artifact SET status = 'failed', last_error_code = 'file_write_failed', last_error_message = ? WHERE id = ?",
+                ).run(message, artifact.id);
+                appendEvent(db, runId, "artifact.failed", {
+                  agentKey: task.assigneeKey,
+                  taskId: task.id,
+                  attemptId: started.id,
+                  correlationId,
+                  payload: {
+                    artifact_id: artifact.id,
+                    error_code: "file_write_failed",
+                    message,
+                  },
+                });
+                artifactWritten = false;
+              }
+              discardWorkspace(db, {
+                workspaceId: workspace.id,
+                reason: "merge_failed",
+              });
             }
+          }
+
+          // 产物与文件交付的最终结果只在合并之后记录，避免证据/副作用与数据库状态矛盾。
+          if (artifactEffectId) {
+            finishSideEffect(db, {
+              id: artifactEffectId,
+              status: artifactWritten ? "succeeded" : "failed",
+              detail: artifactWritten
+                ? { contentHash: digestText(reply.text) }
+                : {
+                    contentHash: digestText(reply.text),
+                    reason: "artifact_delivery_failed",
+                  },
+            });
+          }
+          if (artifact) {
+            recordEvidence(db, {
+              runId,
+              taskId: task.id,
+              attemptId: started.id,
+              kind: "artifact",
+              sourceLevel: "platform_fact",
+              result: artifactWritten ? "passed" : "failed",
+              collector: started.workerId,
+              summary: artifactWritten
+                ? `交付产物写入：${task.purpose ?? task.title}`
+                : `交付产物写入失败：${task.purpose ?? task.title}`,
+              content: reply.text,
+              uri: artifact.relativePath,
+              correlationId,
+              evidenceKey: `${started.id}:artifact`,
+              metadata: {
+                artifactId: artifact.id,
+                relativePath: artifact.relativePath,
+                artifactContentHash: artifact.contentHash,
+              },
+            });
           }
 
           // T4：Agent 的完成声明本身只是 agent_claim；它不能单独满足完成门禁。

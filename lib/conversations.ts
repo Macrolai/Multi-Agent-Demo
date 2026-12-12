@@ -1,6 +1,8 @@
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
 import { verifyProjectFolder } from "@/lib/folders";
+import type { ArchiveFilter } from "@/lib/projects";
+import type { RunStatus } from "@/lib/runs";
 
 export interface ConversationSummary {
   id: string;
@@ -10,6 +12,9 @@ export interface ConversationSummary {
   createdAt: string;
   updatedAt: string;
   messageCount: number;
+  archivedAt: string | null;
+  /** 最近一次 Run 的真实状态，用于侧栏运行中指示。 */
+  latestRunStatus: RunStatus | null;
 }
 
 export interface ReplyTargetSummary {
@@ -45,11 +50,15 @@ interface ConversationRow {
   created_at: string;
   updated_at: string;
   message_count: number;
+  archived_at: string | null;
+  latest_run_status: RunStatus | null;
 }
 
 const CONVERSATION_SELECT = `
   SELECT c.*, p.name AS project_name,
-    (SELECT COUNT(*) FROM message m WHERE m.conversation_id = c.id) AS message_count
+    (SELECT COUNT(*) FROM message m WHERE m.conversation_id = c.id) AS message_count,
+    (SELECT r.status FROM run r WHERE r.conversation_id = c.id
+      ORDER BY r.rowid DESC LIMIT 1) AS latest_run_status
   FROM conversation c
   LEFT JOIN project p ON p.id = c.project_id
 `;
@@ -63,6 +72,8 @@ function toConversation(row: ConversationRow): ConversationSummary {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     messageCount: row.message_count ?? 0,
+    archivedAt: row.archived_at ?? null,
+    latestRunStatus: row.latest_run_status ?? null,
   };
 }
 
@@ -74,11 +85,20 @@ export function listConversations(
     excludeId?: string | null;
     /** 只返回没有归属项目的聊天，用于侧栏“聊天”菜单。 */
     standalone?: boolean;
+    /** 归档过滤：默认只返回未归档会话，且排除已归档项目下的会话。 */
+    archived?: ArchiveFilter;
   } = {},
 ): ConversationSummary[] {
-  const { limit = 20, projectId, excludeId, standalone } = options;
+  const { limit = 20, projectId, excludeId, standalone, archived = "active" } = options;
   const where: string[] = [];
   const params: unknown[] = [];
+  if (archived === "only") {
+    where.push("c.archived_at IS NOT NULL");
+    where.push("(c.project_id IS NULL OR p.archived_at IS NULL)");
+  } else if (archived === "active") {
+    where.push("c.archived_at IS NULL");
+    where.push("(c.project_id IS NULL OR p.archived_at IS NULL)");
+  }
   if (standalone) {
     where.push("c.project_id IS NULL");
   }
@@ -403,6 +423,26 @@ export function updateConversationTitle(
   db.prepare("UPDATE conversation SET title = ?, updated_at = ? WHERE id = ?").run(
     trimmed,
     nowIso(),
+    id,
+  );
+  return { ok: true, conversation: getConversation(db, id)! };
+}
+
+/** Archive or restore a conversation; messages and runs are kept. */
+export function setConversationArchived(
+  db: DB,
+  id: string,
+  archived: boolean,
+): ConversationMutation {
+  const conversation = getConversation(db, id);
+  if (!conversation) {
+    return { ok: false, code: "conversation_not_found", message: "任务不存在", status: 404 };
+  }
+  if ((conversation.archivedAt !== null) === archived) {
+    return { ok: true, conversation };
+  }
+  db.prepare("UPDATE conversation SET archived_at = ? WHERE id = ?").run(
+    archived ? nowIso() : null,
     id,
   );
   return { ok: true, conversation: getConversation(db, id)! };

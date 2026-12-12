@@ -109,9 +109,32 @@ export function createOpenAIStreamer(config: LlmConfig): LlmStreamer {
             stop();
             break;
           }
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+
+          let cancellationTimer: ReturnType<typeof setTimeout> | undefined;
+          const read = reader.read().then((result) => ({ kind: "read" as const, result }));
+          const cancellation = new Promise<{ kind: "cancelled" }>((resolve) => {
+            const poll = () => {
+              if (hooks.isCancelled?.()) {
+                resolve({ kind: "cancelled" });
+                return;
+              }
+              cancellationTimer = setTimeout(poll, 25);
+            };
+            cancellationTimer = setTimeout(poll, 25);
+          });
+
+          try {
+            const next = await Promise.race([read, cancellation]);
+            if (next.kind === "cancelled") {
+              stop();
+              break;
+            }
+            if (next.result.done) break;
+            const { value } = next.result;
+            buffer += decoder.decode(value, { stream: true });
+          } finally {
+            clearTimeout(cancellationTimer);
+          }
 
           const blocks = buffer.split(/\r?\n\r?\n/);
           buffer = blocks.pop() ?? "";
@@ -174,7 +197,11 @@ export function createOpenAIStreamer(config: LlmConfig): LlmStreamer {
         );
       } finally {
         clearTimeout(timer);
-        reader?.releaseLock?.();
+        try {
+          reader?.releaseLock?.();
+        } catch {
+          // A cancelled stream may still have a pending read when cleanup runs.
+        }
       }
 
       return { text, thinking, cancelled };

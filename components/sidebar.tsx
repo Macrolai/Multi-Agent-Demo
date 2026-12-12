@@ -16,6 +16,8 @@ import {
   SparkIcon,
 } from "@/components/icons";
 import { IconButton } from "@/components/icon-button";
+import { ConversationActions } from "@/components/conversation-actions";
+import { RunActivityIndicator } from "@/components/run-activity";
 import { FloatingLayer } from "@/components/floating-layer";
 import { NewProjectDialog } from "@/components/new-project-dialog";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -26,12 +28,14 @@ import { TaskDrawer } from "@/components/task-drawer";
 import { showToast } from "@/components/toast";
 import { folderStatusLabel } from "@/lib/folder-status";
 import type { ProjectSummary } from "@/lib/projects";
+import type { RunStatus } from "@/lib/runs";
 
 export interface SidebarTask {
   id: string;
   title: string;
   updatedAt: string;
   messageCount: number;
+  runStatus?: RunStatus | null;
 }
 
 export interface SidebarProject extends ProjectSummary {
@@ -44,16 +48,22 @@ export interface SidebarChat {
   title: string;
   updatedAt: string;
   messageCount: number;
+  projectName?: string | null;
+  runStatus?: RunStatus | null;
 }
 
 export function Sidebar({
   projects,
   chats = [],
+  archivedProjects = [],
+  archivedChats = [],
   mobileOpen = false,
   onMobileClose = () => {},
 }: {
   projects: SidebarProject[];
   chats?: SidebarChat[];
+  archivedProjects?: SidebarProject[];
+  archivedChats?: SidebarChat[];
   mobileOpen?: boolean;
   onMobileClose?: () => void;
 }) {
@@ -62,6 +72,7 @@ export function Sidebar({
   const [collapsed, setCollapsed] = useState(false);
   const [projectsCollapsed, setProjectsCollapsed] = useState(false);
   const [chatsCollapsed, setChatsCollapsed] = useState(false);
+  const [archivedCollapsed, setArchivedCollapsed] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [dialogOpen, setDialogOpen] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -221,6 +232,26 @@ export function Sidebar({
       return null;
     } catch {
       return "删除失败，请重试";
+    }
+  }
+
+  async function changeProjectArchive(project: SidebarProject, archived: boolean) {
+    closeMenu();
+    try {
+      const response = await fetch(`/api/projects/${project.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ archived }),
+      });
+      if (!response.ok) {
+        showToast(archived ? "归档失败，请重试" : "恢复失败，请重试");
+        return;
+      }
+      showToast(archived ? "项目已归档" : "项目已恢复");
+      if (archived && pathname === `/projects/${project.id}`) router.push("/");
+      router.refresh();
+    } catch {
+      showToast(archived ? "归档失败" : "恢复失败");
     }
   }
 
@@ -471,25 +502,13 @@ export function Sidebar({
                             还没有任务
                           </li>
                         ) : (
-                          project.tasks.map((task) => {
-                            const taskActive = pathname === `/tasks/${task.id}`;
-                            return (
-                              <li key={task.id}>
-                                <Link
-                                  href={`/tasks/${task.id}`}
-                                  aria-current={taskActive ? "page" : undefined}
-                                  className={`relative flex h-7 items-center rounded-m px-2 text-small text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary ${
-                                    taskActive ? "bg-brand-tint8 text-ink-primary" : ""
-                                  }`}
-                                >
-                                  {taskActive ? (
-                                    <span className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand" />
-                                  ) : null}
-                                  <span className="truncate">{task.title}</span>
-                                </Link>
-                              </li>
-                            );
-                          })
+                          project.tasks.map((task) => (
+                            <ConversationRow
+                              key={task.id}
+                              conversation={task}
+                              active={pathname === `/tasks/${task.id}`}
+                            />
+                          ))
                         )}
                         {project.taskCount > project.tasks.length ? (
                           <li>
@@ -579,31 +598,86 @@ export function Sidebar({
                   className="animate-enter space-y-0.5"
                   aria-label="聊天列表"
                 >
-                  {chats.map((chat) => {
-                    const chatActive = pathname === `/tasks/${chat.id}`;
-                    return (
-                      <li key={chat.id}>
-                        <Link
-                          href={`/tasks/${chat.id}`}
-                          aria-current={chatActive ? "page" : undefined}
-                          title={chat.title}
-                          className={`relative flex h-7 items-center rounded-m px-2 text-small text-ink-secondary transition-colors duration-120 hover:bg-hover hover:text-ink-primary ${
-                            chatActive ? "bg-brand-tint8 text-ink-primary" : ""
-                          }`}
-                        >
-                          {chatActive ? (
-                            <span className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand" />
-                          ) : null}
-                          <span className="truncate">{chat.title}</span>
-                        </Link>
-                      </li>
-                    );
-                  })}
+                  {chats.map((chat) => (
+                    <ConversationRow
+                      key={chat.id}
+                      conversation={chat}
+                      active={pathname === `/tasks/${chat.id}`}
+                    />
+                  ))}
                 </ul>
               ) : null}
             </>
           ) : null}
         </section>
+
+        {!collapsed && (archivedProjects.length > 0 || archivedChats.length > 0) ? (
+          <section className="mt-4" aria-labelledby="sidebar-archived-heading">
+            <h2 id="sidebar-archived-heading" className="sr-only">
+              已归档
+            </h2>
+            <div className="flex h-9 items-center justify-between gap-1">
+              <button
+                type="button"
+                aria-expanded={!archivedCollapsed}
+                aria-controls="sidebar-archived-list"
+                aria-label={archivedCollapsed ? "展开已归档" : "收起已归档"}
+                title={archivedCollapsed ? "展开已归档" : "收起已归档"}
+                onClick={() => setArchivedCollapsed((value) => !value)}
+                className="group/section flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-m px-2.5 text-small font-medium text-ink-secondary transition-colors duration-140 hover:bg-hover hover:text-ink-primary focus-visible:shadow-focus focus-visible:outline-none"
+              >
+                <span className="grid h-4 w-4 shrink-0 place-items-center">
+                  <ArchiveIcon size={16} />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-left">已归档</span>
+                <ChevronRightIcon
+                  size={12}
+                  className={`shrink-0 text-ink-tertiary transition-transform duration-200 ease-out-quint ${
+                    archivedCollapsed ? "" : "rotate-90"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {!archivedCollapsed ? (
+              <ul
+                id="sidebar-archived-list"
+                className="animate-enter space-y-0.5"
+                aria-label="已归档列表"
+              >
+                {archivedProjects.map((project) => (
+                  <li key={project.id}>
+                    <div className="group/row relative flex h-7 items-center rounded-m text-small transition-colors duration-120 hover:bg-hover">
+                      <Link
+                        href={`/projects/${project.id}`}
+                        title={project.name}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 px-2 text-ink-secondary transition-colors duration-120 hover:text-ink-primary"
+                      >
+                        <FolderIcon size={16} className="shrink-0" />
+                        <span className="truncate">{project.name}</span>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => void changeProjectArchive(project, false)}
+                        className="mr-1 shrink-0 rounded-s px-1.5 py-0.5 text-caption text-brand transition-colors duration-120 hover:bg-brand-tint8"
+                      >
+                        恢复
+                      </button>
+                    </div>
+                  </li>
+                ))}
+                {archivedChats.map((chat) => (
+                  <ConversationRow
+                    key={chat.id}
+                    conversation={chat}
+                    active={pathname === `/tasks/${chat.id}`}
+                    archived
+                  />
+                ))}
+              </ul>
+            ) : null}
+          </section>
+        ) : null}
 
         <div className={collapsed ? "" : "mt-4"}>
           <NavLink
@@ -615,7 +689,7 @@ export function Sidebar({
           />
         </div>
 
-        <div className={collapsed ? "" : "mt-1"}>
+        <div className={collapsed ? "" : "mt-4"}>
           <NavLink
             href="/settings"
             label="设置"
@@ -667,6 +741,9 @@ export function Sidebar({
             </MenuItem>
             <MenuItem onClick={() => void openInFileManager(menuProject)}>
               在文件管理器中打开
+            </MenuItem>
+            <MenuItem onClick={() => void changeProjectArchive(menuProject, true)}>
+              归档项目
             </MenuItem>
             <MenuItem
               danger
@@ -734,6 +811,109 @@ export function Sidebar({
         onClose={() => setDrawerTarget(null)}
       />
     </aside>
+  );
+}
+
+function ConversationRow({
+  conversation,
+  active,
+  archived = false,
+}: {
+  conversation: SidebarChat;
+  active: boolean;
+  archived?: boolean;
+}) {
+  return (
+    <li>
+      <div
+        className={`group/row relative flex h-7 items-center rounded-m text-small transition-colors duration-120 hover:bg-hover ${
+          active ? "bg-brand-tint8" : ""
+        }`}
+      >
+        {active ? (
+          <span className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand" />
+        ) : null}
+        <Link
+          href={`/tasks/${conversation.id}`}
+          aria-current={active ? "page" : undefined}
+          title={conversation.title}
+          className={`flex min-w-0 flex-1 items-center px-2 transition-colors duration-120 ${
+            active ? "text-ink-primary" : "text-ink-secondary hover:text-ink-primary"
+          }`}
+        >
+          <span className="truncate">{conversation.title}</span>
+        </Link>
+        <RunActivityIndicator status={conversation.runStatus} className="mr-1" />
+        {archived ? (
+          <ArchivedConversationRestore conversation={conversation} />
+        ) : (
+          <span className="mr-1 flex shrink-0 items-center opacity-100 transition-opacity duration-140 md:opacity-0 md:group-hover/row:opacity-100 md:group-focus-within/row:opacity-100">
+            <ConversationActions conversation={conversation} />
+          </span>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function ArchivedConversationRestore({
+  conversation,
+}: {
+  conversation: SidebarChat;
+}) {
+  const router = useRouter();
+  const [busy, setBusy] = useState(false);
+
+  async function restore() {
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/conversations/${conversation.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ archived: false }),
+      });
+      if (!response.ok) {
+        showToast("恢复失败，请重试");
+        return;
+      }
+      showToast("任务已恢复");
+      router.refresh();
+    } catch {
+      showToast("恢复失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={() => void restore()}
+      className="mr-1 shrink-0 rounded-s px-1.5 py-0.5 text-caption text-brand transition-colors duration-120 hover:bg-brand-tint8 disabled:opacity-50"
+    >
+      恢复
+    </button>
+  );
+}
+
+function ArchiveIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M2.5 5.5h11v7a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z" />
+      <path d="M2 2.5h12v3H2z" />
+      <path d="M6.5 8.5h3" />
+    </svg>
   );
 }
 

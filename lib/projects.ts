@@ -26,6 +26,7 @@ export interface ProjectSummary {
   updatedAt: string;
   taskCount: number;
   lastActivityAt: string | null;
+  archivedAt: string | null;
 }
 
 interface ProjectRow {
@@ -42,6 +43,7 @@ interface ProjectRow {
   updated_at: string;
   task_count: number;
   last_activity_at: string | null;
+  archived_at: string | null;
 }
 
 export interface ProjectError {
@@ -55,8 +57,10 @@ export type CreateProjectResult =
 
 const PROJECT_SELECT = `
   SELECT p.*,
-    (SELECT COUNT(*) FROM conversation c WHERE c.project_id = p.id) AS task_count,
-    (SELECT MAX(c.updated_at) FROM conversation c WHERE c.project_id = p.id) AS last_activity_at
+    (SELECT COUNT(*) FROM conversation c
+      WHERE c.project_id = p.id AND c.archived_at IS NULL) AS task_count,
+    (SELECT MAX(c.updated_at) FROM conversation c
+      WHERE c.project_id = p.id AND c.archived_at IS NULL) AS last_activity_at
   FROM project p
 `;
 
@@ -74,17 +78,31 @@ function toSummary(row: ProjectRow): ProjectSummary {
     updatedAt: row.updated_at,
     taskCount: row.task_count ?? 0,
     lastActivityAt: row.last_activity_at,
+    archivedAt: row.archived_at ?? null,
   };
+}
+
+export type ArchiveFilter = "active" | "only" | "all";
+
+function archiveClause(column: string, filter: ArchiveFilter): string {
+  if (filter === "only") return `${column} IS NOT NULL`;
+  if (filter === "all") return "";
+  return `${column} IS NULL`;
 }
 
 /** Sidebar list (plan §11.2). Verifies each bound folder and persists the status. */
 export function listProjects(
   db: DB,
-  options: { verify?: boolean; allowedRoots?: string[] } = {},
+  options: {
+    verify?: boolean;
+    allowedRoots?: string[];
+    archived?: ArchiveFilter;
+  } = {},
 ): ProjectSummary[] {
-  const { verify = true, allowedRoots = allowedRootsFromEnv() } = options;
+  const { verify = true, allowedRoots = allowedRootsFromEnv(), archived = "active" } = options;
+  const where = archiveClause("p.archived_at", archived);
   const rows = db
-    .prepare(`${PROJECT_SELECT} ORDER BY p.created_at DESC`)
+    .prepare(`${PROJECT_SELECT} ${where ? `WHERE ${where}` : ""} ORDER BY p.created_at DESC`)
     .all() as ProjectRow[];
 
   return rows.map((row) => {
@@ -293,6 +311,26 @@ export function updateProject(
     name,
     description,
     nowIso(),
+    id,
+  );
+  return { ok: true, project: getProject(db, id)! };
+}
+
+/** Archive or restore a project without touching its folder or task records. */
+export function setProjectArchived(
+  db: DB,
+  id: string,
+  archived: boolean,
+): ProjectMutationResult {
+  const current = getProject(db, id);
+  if (!current) {
+    return { ok: false, code: "project_not_found", message: "项目不存在", status: 404 };
+  }
+  if ((current.archivedAt !== null) === archived) {
+    return { ok: true, project: current };
+  }
+  db.prepare("UPDATE project SET archived_at = ? WHERE id = ?").run(
+    archived ? nowIso() : null,
     id,
   );
   return { ok: true, project: getProject(db, id)! };

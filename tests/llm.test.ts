@@ -69,6 +69,11 @@ describe("agent prompts", () => {
     expect(workerSystemPrompt("mark")).toContain("需求说明");
   });
 
+  it("teaches Martin to deliver files with file= code blocks", () => {
+    expect(workerSystemPrompt("martin")).toContain("file=");
+    expect(workerSystemPrompt("martin")).toContain("项目文件夹");
+  });
+
   it("does not re-truncate reference material in the worker prompt", () => {
     const longReference = `${"上下文".repeat(1_200)}TAIL_MARKER`;
     const prompt = buildWorkerPrompt({

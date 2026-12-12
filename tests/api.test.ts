@@ -217,6 +217,36 @@ describe("conversations API", () => {
     expect((await cross.json()).error.code).toBe("reply_target_cross_conversation");
   });
 
+  it("reports the latest run status in conversation summaries", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    expect(conversation.latestRunStatus).toBeNull();
+
+    const sent = await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "帮我做一份登录页改版方案，覆盖桌面端与移动端，并补充错误状态与可访问性说明",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    const runId = (await sent.json()).data.run_id as string;
+
+    const queued = await getConversationRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect((await queued.json()).data.latestRunStatus).toBe("queued");
+
+    await executeRun(getDb(), runId, { chunkDelayMs: 0 });
+
+    const done = await getConversationRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect((await done.json()).data.latestRunStatus).toBe("done");
+  });
+
   it("returns 404 for a missing conversation", async () => {
     const response = await postMessage(
       jsonRequest("http://localhost/api/conversations/conv_missing/messages", "POST", {
@@ -328,6 +358,79 @@ describe("project editing, rebinding and deletion API", () => {
     );
     const payload = await response.json();
     expect(payload.data.map((item: { title: string }) => item.title)).toEqual(["任务二", "任务一"]);
+  });
+
+  it("archives and restores a project and hides its tasks until restored", async () => {
+    const project = await createProjectViaApi("可归档项目", "archivable");
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {
+        project_id: project.id,
+        title: "项目内任务",
+      }),
+    );
+    const conversation = (await created.json()).data;
+
+    const archived = await patchProject(
+      jsonRequest(`http://localhost/api/projects/${project.id}`, "PATCH", {
+        archived: true,
+      }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect(archived.status).toBe(200);
+    expect((await archived.json()).data.archivedAt).toBeTruthy();
+
+    const activeProjects = await listProjects(
+      new Request("http://localhost/api/projects"),
+    );
+    const activeIds = ((await activeProjects.json()).data as { id: string }[]).map(
+      (item) => item.id,
+    );
+    expect(activeIds).not.toContain(project.id);
+
+    const archivedProjects = await listProjects(
+      new Request("http://localhost/api/projects?archived=only"),
+    );
+    const archivedIds = ((await archivedProjects.json()).data as { id: string }[]).map(
+      (item) => item.id,
+    );
+    expect(archivedIds).toContain(project.id);
+
+    const visibleTasks = await listConversationsRoute(
+      new Request("http://localhost/api/conversations"),
+    );
+    const visibleTaskIds = ((await visibleTasks.json()).data as { id: string }[]).map(
+      (item) => item.id,
+    );
+    expect(visibleTaskIds).not.toContain(conversation.id);
+
+    const restored = await patchProject(
+      jsonRequest(`http://localhost/api/projects/${project.id}`, "PATCH", {
+        archived: false,
+      }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect(restored.status).toBe(200);
+    expect((await restored.json()).data.archivedAt).toBeNull();
+
+    const restoredTasks = await listConversationsRoute(
+      new Request("http://localhost/api/conversations"),
+    );
+    const restoredTaskIds = ((await restoredTasks.json()).data as { id: string }[]).map(
+      (item) => item.id,
+    );
+    expect(restoredTaskIds).toContain(conversation.id);
+  });
+
+  it("rejects a non-boolean archive flag", async () => {
+    const project = await createProjectViaApi("归档校验项目", "archive-invalid");
+    const response = await patchProject(
+      jsonRequest(`http://localhost/api/projects/${project.id}`, "PATCH", {
+        archived: "yes",
+      }),
+      { params: Promise.resolve({ id: project.id }) },
+    );
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.code).toBe("invalid_archived");
   });
 
   it("deletes application records but keeps the folder and its files", async () => {
@@ -547,6 +650,64 @@ describe("runs API", () => {
 });
 
 describe("conversation immutability and deletion API", () => {
+  it("archives and restores a conversation without losing its messages", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    await postMessage(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}/messages`, "POST", {
+        content: "归档后仍应保留",
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+
+    const archived = await patchConversation(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}`, "PATCH", {
+        archived: true,
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(archived.status).toBe(200);
+    expect((await archived.json()).data.archivedAt).toBeTruthy();
+
+    const visible = await listConversationsRoute(
+      new Request("http://localhost/api/conversations"),
+    );
+    const visibleIds = ((await visible.json()).data as { id: string }[]).map(
+      (item) => item.id,
+    );
+    expect(visibleIds).not.toContain(conversation.id);
+
+    const archivedList = await listConversationsRoute(
+      new Request("http://localhost/api/conversations?archived=only"),
+    );
+    const archivedIds = ((await archivedList.json()).data as { id: string }[]).map(
+      (item) => item.id,
+    );
+    expect(archivedIds).toContain(conversation.id);
+
+    const archivedMessages = await listMessagesRoute(
+      new Request(`http://localhost/api/conversations/${conversation.id}/messages`),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(archivedMessages.status).toBe(200);
+    expect((await archivedMessages.json()).data.items).toHaveLength(1);
+
+    const restored = await patchConversation(
+      jsonRequest(`http://localhost/api/conversations/${conversation.id}`, "PATCH", {
+        archived: false,
+      }),
+      { params: Promise.resolve({ id: conversation.id }) },
+    );
+    expect(restored.status).toBe(200);
+    expect((await restored.json()).data.archivedAt).toBeNull();
+    const restoredIds = ((await (
+      await listConversationsRoute(new Request("http://localhost/api/conversations"))
+    ).json()).data as { id: string }[]).map((item) => item.id);
+    expect(restoredIds).toContain(conversation.id);
+  });
+
   it("rejects changing project_id, allows title edits and deletes the task", async () => {
     const created = await postConversation(
       jsonRequest("http://localhost/api/conversations", "POST", {}),

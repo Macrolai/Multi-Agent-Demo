@@ -5,8 +5,13 @@ import { fail, ok, readJson } from "@/lib/http";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  const projects = listProjects(getDb());
+export async function GET(request?: Request) {
+  const archivedParam = request
+    ? new URL(request.url).searchParams.get("archived")
+    : null;
+  const archived =
+    archivedParam === "only" || archivedParam === "all" ? archivedParam : "active";
+  const projects = listProjects(getDb(), { archived });
   return ok(projects);
 }
 

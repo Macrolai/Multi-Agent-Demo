@@ -5,6 +5,7 @@ import type { AgentKey } from "@/lib/agents";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
 import { allowedRootsFromEnv, verifyProjectFolder } from "@/lib/folders";
+import { parseFileBlocks } from "@/lib/file-blocks";
 import { appendEvent } from "@/lib/run-events";
 
 export type ArtifactStatus = "pending" | "writing" | "written" | "failed" | "skipped";
@@ -153,6 +154,11 @@ export interface WriteArtifactInput {
   correlationId?: string | null;
   /** Used when retrying an existing Artifact so its path never changes. */
   forcedRelativePath?: string | null;
+  /**
+   * 调用方校验文件交付失败时传入。Markdown 产物仍保留，但产物标记为失败，
+   * 避免出现“部分文件已交付”的不一致状态。
+   */
+  fileDeliveryError?: string | null;
 }
 
 interface ProjectFolderRow {
@@ -351,6 +357,40 @@ export async function writeArtifact(
     try {
       fs.writeFileSync(temporary, body, { encoding: "utf8" });
       fs.renameSync(temporary, target);
+      if (input.fileDeliveryError) {
+        const failed = upsertArtifact(db, input, {
+          ...base,
+          status: "failed",
+          errorCode: "file_write_failed",
+          errorMessage: input.fileDeliveryError,
+          attempts,
+        });
+        db.prepare(
+          `INSERT INTO file_write_log
+            (id, artifact_id, attempt, status, error_code, error_message, duration_ms, created_at)
+           VALUES (?, ?, ?, 'failed', ?, ?, 0, ?)`,
+        ).run(
+          `fwl_${randomUUID()}`,
+          failed.id,
+          attempts,
+          failed.errorCode,
+          failed.errorMessage,
+          nowIso(),
+        );
+        appendEvent(db, input.runId, "artifact.failed", {
+          agentKey: input.agentKey,
+          taskId: input.taskId,
+          attemptId: input.attemptId ?? null,
+          correlationId: input.correlationId ?? null,
+          payload: {
+            artifact_id: failed.id,
+            relative_path: relativePath,
+            error_code: "file_write_failed",
+            message: input.fileDeliveryError,
+          },
+        });
+        return failed;
+      }
       const written = upsertArtifact(db, input, {
         ...base,
         status: "written",
@@ -452,6 +492,8 @@ export function finalizeRunArtifactStatus(db: DB, runId: string): string | null 
   return status;
 }
 
+const README_INDEX_MARKER = "这是 Atoms 项目文件夹。Agent 产出会写入 `runs/` 目录。";
+
 /** Rewrite the project README index (plan §6.2), best effort. */
 export function rebuildProjectReadme(db: DB, projectId: string): void {
   const project = db
@@ -472,7 +514,7 @@ export function rebuildProjectReadme(db: DB, projectId: string): void {
 
   const lines = [`# ${project.name}`, ""];
   if (project.description) lines.push(project.description, "");
-  lines.push("这是 Atoms 项目文件夹。Agent 产出会写入 `runs/` 目录。", "", "## 最近运行", "");
+  lines.push(README_INDEX_MARKER, "", "## 最近运行", "");
   const entries = [...runs.entries()].slice(0, 20);
   if (entries.length === 0) {
     lines.push("暂无运行。");
@@ -490,6 +532,13 @@ export function rebuildProjectReadme(db: DB, projectId: string): void {
   const target = path.join(project.folder_path, "README.md");
   const temporary = `${target}.tmp-${randomUUID()}`;
   try {
+    // Agent 或用户交付的 README 不是平台索引，改写会丢失其内容。
+    const existing = fs.readFileSync(target, "utf8");
+    if (!existing.includes(README_INDEX_MARKER)) return;
+  } catch {
+    // README 不存在：按索引生成。
+  }
+  try {
     fs.mkdirSync(project.folder_path, { recursive: true });
     fs.writeFileSync(temporary, `${lines.join("\n")}\n`, "utf8");
     fs.renameSync(temporary, target);
@@ -506,6 +555,14 @@ export async function retryArtifact(db: DB, id: string): Promise<ArtifactView | 
   const artifact = getArtifact(db, id);
   if (!artifact) return null;
   const purpose = artifact.fileName.replace(/^\d+-[a-z]+-/, "").replace(/\.md$/, "");
+  // 重试只重写 Markdown，无法重新进入工作区审查/合并；包含文件交付的产物不能因此谎报成功。
+  const delivery = parseFileBlocks(artifact.contentMd);
+  const fileDeliveryError =
+    delivery.errors.length > 0
+      ? `文件交付未通过校验：${delivery.errors[0].message}`
+      : delivery.blocks.length > 0
+        ? "产物包含文件交付，需重新执行任务以完成工作区审查与合并"
+        : null;
   return writeArtifact(db, {
     projectId: artifact.projectId,
     conversationId: artifact.conversationId ?? "",
@@ -516,6 +573,7 @@ export async function retryArtifact(db: DB, id: string): Promise<ArtifactView | 
     purpose,
     contentMd: artifact.contentMd,
     forcedRelativePath: artifact.relativePath,
+    fileDeliveryError,
   });
 }
 

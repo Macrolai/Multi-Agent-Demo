@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createConversation } from "@/lib/conversations";
@@ -74,6 +75,139 @@ function insertTask(
 }
 
 describe("T2 isolated task workspaces", () => {
+  let taskOrder = 1;
+
+  function approvedWorkspace(
+    db: ReturnType<typeof createDatabase>,
+    runId: string,
+    rootDir: string,
+    files: [string, string][],
+  ) {
+    const taskId = `task_${randomUUID()}`;
+    insertTask(db, runId, taskId, "martin", taskOrder++);
+    const workspace = createTaskWorkspace(db, {
+      runId,
+      taskId,
+      attemptId: `attempt_${randomUUID()}`,
+      owner: "martin",
+      baselineCommit: "sha",
+      rootDir,
+    });
+    for (const [relativePath, content] of files) {
+      stageWorkspaceFile(db, workspace.id, relativePath, content);
+    }
+    commitWorkspace(db, workspace.id);
+    recordWorkspaceTest(db, { workspaceId: workspace.id, command: "test", exitCode: 0 });
+    reviewWorkspace(db, {
+      workspaceId: workspace.id,
+      reviewer: "reviewer",
+      decision: "approved",
+    });
+    return workspace;
+  }
+
+  it("refuses to merge .git or the platform marker in any letter case", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const destination = path.join(root, "destination");
+    fs.mkdirSync(destination);
+
+    const marker = approvedWorkspace(db, run.id, path.join(root, "ws-marker"), [
+      [".Atoms-Project.json", "{}"],
+      ["src/app.py", "print('ok')"],
+    ]);
+    expect(() =>
+      mergeWorkspace(db, { workspaceId: marker.id, destinationDir: destination }),
+    ).toThrow(/平台保留路径/);
+    expect(fs.existsSync(path.join(destination, ".Atoms-Project.json"))).toBe(false);
+
+    const git = approvedWorkspace(db, run.id, path.join(root, "ws-git"), [
+      [".git/config", "[core]"],
+    ]);
+    expect(() =>
+      mergeWorkspace(db, { workspaceId: git.id, destinationDir: destination }),
+    ).toThrow(/平台保留路径/);
+    expect(fs.existsSync(path.join(destination, ".git"))).toBe(false);
+  });
+
+  it("refuses to merge through a symlink that escapes the project folder", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const workspace = approvedWorkspace(db, run.id, path.join(root, "ws-link"), [
+      ["linked/escape.txt", "evil"],
+      ["src/app.py", "print('ok')"],
+    ]);
+    const destination = path.join(root, "destination");
+    const outside = path.join(root, "outside");
+    fs.mkdirSync(destination);
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(destination, "linked"));
+
+    expect(() =>
+      mergeWorkspace(db, { workspaceId: workspace.id, destinationDir: destination }),
+    ).toThrow(/符号链接/);
+    expect(fs.existsSync(path.join(outside, "escape.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(destination, "src/app.py"))).toBe(false);
+  });
+
+  it("writes nothing when a later delivery path fails preflight", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const workspace = approvedWorkspace(db, run.id, path.join(root, "ws-atomic"), [
+      ["a-first.txt", "first"],
+      ["z-link/escape.txt", "evil"],
+    ]);
+    const destination = path.join(root, "destination");
+    const outside = path.join(root, "outside");
+    fs.mkdirSync(destination);
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(destination, "z-link"));
+
+    expect(() =>
+      mergeWorkspace(db, { workspaceId: workspace.id, destinationDir: destination }),
+    ).toThrow(/符号链接/);
+    // 第二个路径失败时，第一个文件也不能已经落盘。
+    expect(fs.existsSync(path.join(destination, "a-first.txt"))).toBe(false);
+    expect(fs.existsSync(path.join(outside, "escape.txt"))).toBe(false);
+  });
+
+  it("rejects a symlinked destination root", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const workspace = approvedWorkspace(db, run.id, path.join(root, "ws-root-link"), [
+      ["note.txt", "content"],
+    ]);
+    const realDestination = path.join(root, "real-destination");
+    fs.mkdirSync(realDestination);
+    const linkedDestination = path.join(root, "linked-destination");
+    fs.symlinkSync(realDestination, linkedDestination);
+
+    expect(() =>
+      mergeWorkspace(db, { workspaceId: workspace.id, destinationDir: linkedDestination }),
+    ).toThrow(/根目录是符号链接/);
+    expect(fs.readdirSync(realDestination)).toEqual([]);
+  });
+
+  it("merges declared files but not the outputs staging area", () => {
+    const db = createDatabase(":memory:");
+    const { root, run } = setup(db);
+    const workspace = approvedWorkspace(db, run.id, path.join(root, "ws-outputs"), [
+      ["outputs/reply.md", "回复"],
+      ["src/app.py", "print('ok')"],
+    ]);
+    const destination = path.join(root, "destination");
+
+    const merged = mergeWorkspace(db, {
+      workspaceId: workspace.id,
+      destinationDir: destination,
+      excludePrefixes: ["outputs/"],
+    });
+
+    expect(merged.status).toBe("merged");
+    expect(fs.readFileSync(path.join(destination, "src/app.py"), "utf8")).toBe("print('ok')");
+    expect(fs.existsSync(path.join(destination, "outputs"))).toBe(false);
+  });
+
   it("keeps two agents writing the same file in separate workspaces without overwriting", () => {
     const db = createDatabase(":memory:");
     const { root, run } = setup(db);

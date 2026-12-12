@@ -5,13 +5,19 @@ import {
   finalizeRunArtifactStatus,
   getArtifact,
   listArtifacts,
+  rebuildProjectReadme,
   retryArtifact,
   writeArtifact,
 } from "@/lib/artifacts";
 import { createConversation } from "@/lib/conversations";
 import { createDatabase } from "@/lib/db";
+import { listEvidenceForAttempt } from "@/lib/evidence";
+import { parseFileBlocks } from "@/lib/file-blocks";
+import type { LlmStreamer } from "@/lib/llm";
 import { createProject } from "@/lib/projects";
 import { createRun, executeRun, getRun, startRunForConversation } from "@/lib/runs";
+import { saveLlmSettings } from "@/lib/settings";
+import { listWorkspacesForRun } from "@/lib/workspaces";
 import { cleanupTempRoots, makeTempRoot } from "./helpers";
 
 afterEach(() => cleanupTempRoots());
@@ -160,6 +166,303 @@ describe("artifact persistence", () => {
     expect(retried?.status).toBe("written");
     expect(fs.existsSync(target)).toBe(true);
     expect(finalizeRunArtifactStatus(db, run.id)).toBe("all_written");
+  });
+
+  it("leaves declared files to the attempt workspace instead of writing them directly", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    const run = createRun(db, conversation.id, "交付代码文件");
+    const content = [
+      "## 实现说明",
+      "",
+      "```python file=src/crawl.py",
+      "print('hello')",
+      "```",
+    ].join("\n");
+
+    const artifact = await writeArtifact(db, {
+      projectId,
+      conversationId: conversation.id,
+      runId: run.id,
+      taskId: null,
+      agentKey: "martin",
+      seq: 1,
+      purpose: "实现说明",
+      contentMd: content,
+    });
+
+    expect(artifact.status).toBe("written");
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    // 文件必须经过 Attempt 工作区的审查/合并，writeArtifact 只负责 Markdown 产物。
+    expect(fs.existsSync(path.join(project.folder_path, "src/crawl.py"))).toBe(false);
+    expect(fs.existsSync(path.join(project.folder_path, artifact.relativePath))).toBe(true);
+  });
+
+  it("marks the artifact failed when file delivery validation fails", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    const run = createRun(db, conversation.id, "非法路径");
+    const content = ["```text file=../escape.py", "evil", "```"].join("\n");
+    const delivery = parseFileBlocks(content);
+    expect(delivery.blocks).toEqual([]);
+    expect(delivery.errors).toHaveLength(1);
+
+    const artifact = await writeArtifact(db, {
+      projectId,
+      conversationId: conversation.id,
+      runId: run.id,
+      taskId: null,
+      agentKey: "martin",
+      seq: 1,
+      purpose: "实现说明",
+      contentMd: content,
+      fileDeliveryError: `文件交付未通过校验：${delivery.errors[0].message}`,
+    });
+
+    expect(artifact.status).toBe("failed");
+    expect(artifact.errorCode).toBe("file_write_failed");
+    expect(artifact.errorMessage).toContain("文件交付未通过校验");
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    expect(fs.existsSync(path.join(path.dirname(project.folder_path), "escape.py"))).toBe(false);
+  });
+
+  it("does not report success when retrying an artifact that still contains file delivery", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    const run = createRun(db, conversation.id, "重试文件交付");
+    const content = ["```python file=src/crawl.py", "print('hello')", "```"].join("\n");
+
+    const failed = await writeArtifact(db, {
+      projectId,
+      conversationId: conversation.id,
+      runId: run.id,
+      taskId: null,
+      agentKey: "martin",
+      seq: 1,
+      purpose: "实现说明",
+      contentMd: content,
+      fileDeliveryError: "文件交付暂存失败",
+    });
+    expect(failed.status).toBe("failed");
+
+    // 重试只能重写 Markdown，不能绕过工作区审查/合并直接交付文件。
+    const retried = await retryArtifact(db, failed.id);
+    expect(retried?.status).toBe("failed");
+    expect(retried?.errorMessage).toContain("需重新执行任务");
+  });
+
+  it("keeps an agent-delivered README instead of overwriting it with the index", () => {
+    const db = createDatabase(":memory:");
+    const { projectId } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    fs.writeFileSync(path.join(project.folder_path, "README.md"), "# 我自己的 README\n", "utf8");
+
+    rebuildProjectReadme(db, projectId);
+
+    expect(fs.readFileSync(path.join(project.folder_path, "README.md"), "utf8")).toBe(
+      "# 我自己的 README\n",
+    );
+  });
+
+  it("delivers Martin's file blocks into the project folder through a real run", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    saveLlmSettings(db, {
+      baseUrl: "https://page.example.com/v1",
+      apiKey: "page-key",
+      model: "page-model",
+      maxTokens: 8000,
+    });
+    const started = startRunForConversation(
+      db,
+      conversation.id,
+      "@Martin 把爬虫实现写入项目目录",
+    );
+    if (!started.ok) throw new Error("start failed");
+
+    const reply = [
+      "## 实现说明",
+      "",
+      "```python file=src/crawl.py",
+      "print('trending')",
+      "```",
+    ].join("\n");
+    const worker: LlmStreamer = {
+      async stream(_request, hooks) {
+        hooks.onDelta?.(reply);
+        return { text: reply, thinking: "", cancelled: false };
+      },
+    };
+    const summary: LlmStreamer = {
+      async stream() {
+        return { text: "## 执行汇总\n\n完成。", thinking: "", cancelled: false };
+      },
+    };
+
+    await executeRun(db, started.value.run.id, {
+      chunkDelayMs: 0,
+      directAgent: "martin",
+      llmStreamer: worker,
+      summaryStreamer: summary,
+    });
+
+    const run = getRun(db, started.value.run.id)!;
+    expect(run.status).toBe("done");
+    expect(run.artifactWriteStatus).toBe("all_written");
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    expect(fs.readFileSync(path.join(project.folder_path, "src/crawl.py"), "utf8")).toBe(
+      "print('trending')",
+    );
+    // outputs/ 只是工作区里的回复暂存区，不应出现在项目目录。
+    expect(fs.existsSync(path.join(project.folder_path, "outputs"))).toBe(false);
+    expect(listWorkspacesForRun(db, run.id).map((workspace) => workspace.status)).toEqual([
+      "merged",
+    ]);
+    const attempt = db
+      .prepare("SELECT id FROM task_attempt WHERE run_id = ?")
+      .get(run.id) as { id: string };
+    const evidence = listEvidenceForAttempt(db, attempt.id).find(
+      (item) => item.kind === "artifact",
+    )!;
+    expect(evidence.result).toBe("passed");
+    const effect = db
+      .prepare("SELECT status FROM side_effect_log WHERE attempt_id = ? AND kind = 'artifact_write'")
+      .get(attempt.id) as { status: string };
+    expect(effect.status).toBe("succeeded");
+  });
+
+  it("fails delivery and merges nothing when a file fence is unclosed", async () => {
+    const db = createDatabase(":memory:");
+    const { projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    saveLlmSettings(db, {
+      baseUrl: "https://page.example.com/v1",
+      apiKey: "page-key",
+      model: "page-model",
+      maxTokens: 8000,
+    });
+    const started = startRunForConversation(
+      db,
+      conversation.id,
+      "@Martin 把爬虫实现写入项目目录",
+    );
+    if (!started.ok) throw new Error("start failed");
+
+    const reply = [
+      "## 实现说明",
+      "",
+      "```python file=src/crawl.py",
+      "print('partial')",
+      "",
+      "后续说明不能当成文件内容。",
+    ].join("\n");
+    const worker: LlmStreamer = {
+      async stream() {
+        return { text: reply, thinking: "", cancelled: false };
+      },
+    };
+    const summary: LlmStreamer = {
+      async stream() {
+        return { text: "## 执行汇总\n\n完成。", thinking: "", cancelled: false };
+      },
+    };
+
+    await executeRun(db, started.value.run.id, {
+      chunkDelayMs: 0,
+      directAgent: "martin",
+      llmStreamer: worker,
+      summaryStreamer: summary,
+    });
+
+    const run = getRun(db, started.value.run.id)!;
+    expect(run.status).toBe("done");
+    expect(run.artifactWriteStatus).toBe("partial");
+    const martin = listArtifacts(db, projectId).find((item) => item.agentKey === "martin")!;
+    expect(martin.status).toBe("failed");
+    expect(martin.errorCode).toBe("file_write_failed");
+    expect(martin.errorMessage).toContain("文件块未闭合");
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    expect(fs.existsSync(path.join(project.folder_path, "src/crawl.py"))).toBe(false);
+    expect(listWorkspacesForRun(db, run.id).map((workspace) => workspace.status)).toEqual([
+      "discarded",
+    ]);
+  });
+
+  it("fails delivery when the project folder redirects a declared path through a symlink", async () => {
+    const db = createDatabase(":memory:");
+    const { root, projectId, conversation } = setup(db);
+    if (!projectId) throw new Error("missing project");
+    saveLlmSettings(db, {
+      baseUrl: "https://page.example.com/v1",
+      apiKey: "page-key",
+      model: "page-model",
+      maxTokens: 8000,
+    });
+    const project = db.prepare("SELECT folder_path FROM project WHERE id = ?").get(projectId) as {
+      folder_path: string;
+    };
+    const outside = path.join(root, "outside");
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(project.folder_path, "linked"));
+
+    const started = startRunForConversation(db, conversation.id, "@Martin 写入项目目录");
+    if (!started.ok) throw new Error("start failed");
+    const reply = ["```text file=linked/escape.txt", "evil", "```"].join("\n");
+    const worker: LlmStreamer = {
+      async stream() {
+        return { text: reply, thinking: "", cancelled: false };
+      },
+    };
+    const summary: LlmStreamer = {
+      async stream() {
+        return { text: "## 执行汇总\n\n完成。", thinking: "", cancelled: false };
+      },
+    };
+
+    await executeRun(db, started.value.run.id, {
+      chunkDelayMs: 0,
+      directAgent: "martin",
+      llmStreamer: worker,
+      summaryStreamer: summary,
+    });
+
+    const run = getRun(db, started.value.run.id)!;
+    expect(run.status).toBe("done");
+    expect(run.artifactWriteStatus).toBe("partial");
+    const martin = listArtifacts(db, projectId).find((item) => item.agentKey === "martin")!;
+    expect(martin.status).toBe("failed");
+    expect(martin.errorCode).toBe("file_write_failed");
+    expect(martin.errorMessage).toContain("合并失败");
+    expect(fs.existsSync(path.join(outside, "escape.txt"))).toBe(false);
+    expect(listWorkspacesForRun(db, run.id).map((workspace) => workspace.status)).toEqual([
+      "discarded",
+    ]);
+    const attempt = db
+      .prepare("SELECT id FROM task_attempt WHERE run_id = ?")
+      .get(run.id) as { id: string };
+    const evidence = listEvidenceForAttempt(db, attempt.id).find(
+      (item) => item.kind === "artifact",
+    )!;
+    expect(evidence.result).toBe("failed");
+    const effect = db
+      .prepare("SELECT status FROM side_effect_log WHERE attempt_id = ? AND kind = 'artifact_write'")
+      .get(attempt.id) as { status: string };
+    expect(effect.status).toBe("failed");
   });
 
   it("fails with folder_unavailable when the project folder disappeared", async () => {

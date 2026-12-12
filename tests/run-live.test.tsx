@@ -170,6 +170,34 @@ describe("run live panel", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/runs/run_1/retry", { method: "POST" });
   });
 
+  it("reports a failed stop request and clears the error after a successful retry", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<RunLive runId="run_1" initialStatus="running" conversationId="conv_1" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "停止执行" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("停止请求失败，请重试");
+    expect(screen.getByRole("button", { name: "停止执行" })).toBeEnabled();
+
+    await userEvent.click(screen.getByRole("button", { name: "停止执行" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports when the stop request cannot be sent", async () => {
+    const fetchMock = vi.fn().mockRejectedValueOnce(new Error("network unavailable"));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<RunLive runId="run_1" initialStatus="running" conversationId="conv_1" />);
+
+    await userEvent.click(screen.getByRole("button", { name: "停止执行" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("停止请求失败，请重试");
+    expect(screen.getByRole("button", { name: "停止执行" })).toBeEnabled();
+  });
+
   it("labels a fallback plan with its reason", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: {} }) }));
     render(<RunLive runId="run_1" initialStatus="running" conversationId="conv_1" />);

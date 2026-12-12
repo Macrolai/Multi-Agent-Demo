@@ -1,6 +1,7 @@
 import {
   deleteConversation,
   getConversation,
+  setConversationArchived,
   updateConversationTitle,
 } from "@/lib/conversations";
 import { getDb } from "@/lib/db";
@@ -28,8 +29,16 @@ export async function PATCH(request: Request, { params }: Context) {
   if (body.title !== undefined && typeof body.title !== "string") {
     return fail("invalid_title", "任务标题格式不正确", 400);
   }
+  if (body.archived !== undefined && typeof body.archived !== "boolean") {
+    return fail("invalid_archived", "归档状态格式不正确", 400);
+  }
   const result = updateConversationTitle(getDb(), id, body.title as string | undefined);
   if (!result.ok) return fail(result.code, result.message, result.status);
+  if (body.archived !== undefined) {
+    const archived = setConversationArchived(getDb(), id, body.archived);
+    if (!archived.ok) return fail(archived.code, archived.message, archived.status);
+    return ok(archived.conversation);
+  }
   return ok(result.conversation);
 }
 

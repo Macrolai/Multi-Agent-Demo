@@ -2,6 +2,10 @@ import type { SVGProps } from "react";
 
 type IconProps = SVGProps<SVGSVGElement> & { size?: number };
 
+// Menu icons (home / folder / chat / calendar / settings) share one optical
+// frame: every glyph is drawn between y=2.5 and y=13.5 inside the 16-unit
+// viewBox, so they render at the same height in the sidebar menu bar.
+
 function base({ size = 16, ...props }: IconProps) {
   return {
     width: size,
@@ -21,7 +25,7 @@ export function HomeIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
       <path d="M2.5 7.2 8 2.5l5.5 4.7" />
-      <path d="M4 6.8v6.2h8V6.8" />
+      <path d="M4 6.8v6.7h8V6.8" />
     </svg>
   );
 }
@@ -38,7 +42,7 @@ export function CalendarIcon(props: IconProps) {
 export function FolderIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
-      <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.2l1.2 1.5h5.6A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z" />
+      <path d="M2 4A1.5 1.5 0 0 1 3.5 2.5h2.2l1.2 1.5h5.6A1.5 1.5 0 0 1 14 5.5v6.5A1.5 1.5 0 0 1 12.5 13.5h-9A1.5 1.5 0 0 1 2 12z" />
     </svg>
   );
 }
@@ -46,7 +50,7 @@ export function FolderIcon(props: IconProps) {
 export function ChatIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
-      <path d="M13.5 8.2c0 2.7-2.5 4.8-5.5 4.8-.7 0-1.4-.1-2-.3L3 14l.8-2.4c-.8-.8-1.3-1.9-1.3-3.1C2.5 5.8 5 3.7 8 3.7s5.5 2 5.5 4.5z" />
+      <path d="M13.5 7.5c0 2.8-2.5 5-5.5 5-.8 0-1.5-.1-2.2-.4L3 13.5l.8-2.4C3 10.2 2.5 9 2.5 7.5 2.5 5 5 2.5 8 2.5s5.5 2.5 5.5 5z" />
     </svg>
   );
 }
@@ -55,7 +59,7 @@ export function SettingsIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
       <circle cx="8" cy="8" r="2.1" />
-      <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" />
+      <path d="M8 2.5v1.6M8 11.9v1.6M2.5 8h1.6M11.9 8h1.6M4.1 4.1l.7.7M11.9 4.1l-.7.7M4.1 11.9l.7-.7M11.9 11.9l-.7-.7" />
     </svg>
   );
 }

@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS project (
   bound_at TEXT NOT NULL,
   last_verified_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  archived_at TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_project_folder_path ON project(folder_path);
@@ -36,7 +37,8 @@ CREATE TABLE IF NOT EXISTS conversation (
   title TEXT NOT NULL DEFAULT '新任务',
   project_id TEXT REFERENCES project(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  archived_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_conversation_project ON conversation(project_id);

@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { CloseIcon } from "@/components/icons";
+import { ConversationActions } from "@/components/conversation-actions";
+import { RunActivityIndicator } from "@/components/run-activity";
 import { relativeTime } from "@/lib/format";
 import type { ConversationSummary } from "@/lib/conversations";
 
@@ -17,6 +19,7 @@ export function TaskDrawer({ project, open, onClose }: TaskDrawerProps) {
   const [tasks, setTasks] = useState<ConversationSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
   const projectId = project?.id ?? null;
 
@@ -40,7 +43,7 @@ export function TaskDrawer({ project, open, onClose }: TaskDrawerProps) {
     return () => {
       cancelled = true;
     };
-  }, [open, projectId]);
+  }, [open, projectId, reloadToken]);
 
   useEffect(() => {
     if (!open) return;
@@ -94,17 +97,29 @@ export function TaskDrawer({ project, open, onClose }: TaskDrawerProps) {
           ) : (
             <ul>
               {tasks.map((task) => (
-                <li key={task.id}>
+                <li
+                  key={task.id}
+                  className="group/row relative flex items-center rounded-m transition-colors duration-120 hover:bg-hover"
+                >
                   <Link
                     href={`/tasks/${task.id}`}
                     onClick={onClose}
-                    className="flex h-14 flex-col justify-center rounded-m px-4 transition-colors duration-120 hover:bg-hover"
+                    className="flex h-14 min-w-0 flex-1 flex-col justify-center px-4"
                   >
                     <span className="truncate text-body-strong text-ink-primary">{task.title}</span>
                     <span className="text-caption text-ink-tertiary">
                       {task.messageCount} 条消息 · {relativeTime(task.updatedAt)}
                     </span>
                   </Link>
+                  <span className="mr-2 flex shrink-0 items-center gap-1">
+                    <RunActivityIndicator status={task.latestRunStatus} />
+                    <span className="opacity-100 transition-opacity duration-140 md:opacity-0 md:group-hover/row:opacity-100 md:group-focus-within/row:opacity-100">
+                      <ConversationActions
+                        conversation={task}
+                        onChanged={() => setReloadToken((value) => value + 1)}
+                      />
+                    </span>
+                  </span>
                 </li>
               ))}
             </ul>

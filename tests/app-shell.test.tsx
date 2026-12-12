@@ -25,6 +25,7 @@ const PROJECT: SidebarProject = {
   updatedAt: "2026-12-09T10:00:00Z",
   taskCount: 0,
   lastActivityAt: null,
+  archivedAt: null,
   tasks: [],
 };
 

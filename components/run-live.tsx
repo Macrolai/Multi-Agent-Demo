@@ -156,6 +156,7 @@ export function RunLive({
   const [expanded, setExpanded] = useState<boolean | null>(null);
   const [visibleTimeline, setVisibleTimeline] = useState(50);
   const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [now, setNow] = useState(Date.now());
   const finishedRef = useRef(false);
@@ -342,9 +343,13 @@ export function RunLive({
   const steps = timeline.length;
 
   async function stop() {
+    setStopError(null);
     setStopping(true);
     try {
-      await fetch(`/api/runs/${runId}/stop`, { method: "POST" });
+      const response = await fetch(`/api/runs/${runId}/stop`, { method: "POST" });
+      if (!response.ok) throw new Error("stop request failed");
+    } catch {
+      setStopError("停止请求失败，请重试");
     } finally {
       setStopping(false);
     }
@@ -686,18 +691,25 @@ export function RunLive({
       ) : null}
 
       {running ? (
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void stop()}
-            disabled={stopping}
-            className="press h-8 rounded-m px-3 text-small text-ink-secondary shadow-rim hover:bg-hover hover:text-ink-primary disabled:opacity-60"
-          >
-            {stopping ? "正在停止…" : "停止执行"}
-          </button>
-          <span className="text-caption text-ink-tertiary">
-            {connection === "reconnecting" ? "连接中断，正在补发事件…" : "停止后保留已完成任务"}
-          </span>
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void stop()}
+              disabled={stopping}
+              className="press h-8 rounded-m px-3 text-small text-ink-secondary shadow-rim hover:bg-hover hover:text-ink-primary disabled:opacity-60"
+            >
+              {stopping ? "正在停止…" : "停止执行"}
+            </button>
+            <span className="text-caption text-ink-tertiary">
+              {connection === "reconnecting" ? "连接中断，正在补发事件…" : "停止后保留已完成任务"}
+            </span>
+          </div>
+          {stopError ? (
+            <p role="alert" className="text-caption text-red-600">
+              {stopError}
+            </p>
+          ) : null}
         </div>
       ) : status === "failed" ? (
         <button

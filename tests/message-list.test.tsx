@@ -108,6 +108,31 @@ describe("message list", () => {
     expect(screen.getByText("Mark")).toBeInTheDocument();
   });
 
+  it("formats agent output code blocks in the conversation", () => {
+    render(
+      <MessageList
+        conversationId="conv_1"
+        initial={{
+          items: [
+            message(
+              "msg_2",
+              "## 实现说明\n\n```shell\nnpm test\nnpm run build\n```\n\n已完成。",
+              "agent",
+            ),
+          ],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    expect(screen.getByRole("heading", { name: "实现说明" })).toBeInTheDocument();
+    expect(screen.getByText("Shell")).toBeInTheDocument();
+    expect(screen.getByText(/npm run build/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制代码" })).toBeInTheDocument();
+    expect(screen.queryByText(/```/)).not.toBeInTheDocument();
+  });
+
   it("keeps an agent's thinking process expandable after refresh", () => {
     render(
       <MessageList

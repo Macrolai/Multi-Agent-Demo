@@ -7,6 +7,7 @@ import { FolderStatusBadge } from "@/components/folder-status-badge";
 import { ArtifactButton } from "@/components/artifact-button";
 import { MobileMenuButton } from "@/components/app-shell";
 import { FolderIcon } from "@/components/icons";
+import { RunActivityIndicator } from "@/components/run-activity";
 
 export function AppHeader({
   left,
@@ -53,6 +54,7 @@ export function TaskHeaderLeft({
   return (
     <>
       <h2 className="max-w-[320px] truncate text-h3 text-ink-primary">{conversation.title}</h2>
+      <RunActivityIndicator status={conversation.latestRunStatus} />
       {project ? (
         <>
           <Link
@@ -123,7 +125,12 @@ function RecentTasks({
                 active ? "bg-brand-tint8 ring-1 ring-inset ring-brand-tint12" : ""
               }`}
             >
-              <span className="truncate text-small font-medium text-ink-primary">{item.title}</span>
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-small font-medium text-ink-primary">
+                  {item.title}
+                </span>
+                <RunActivityIndicator status={item.latestRunStatus} />
+              </span>
               <span className="truncate text-caption text-ink-tertiary">
                 {item.projectName ?? "普通任务"} · {relativeTime(item.updatedAt)}
               </span>

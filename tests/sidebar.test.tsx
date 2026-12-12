@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Sidebar, type SidebarChat, type SidebarProject } from "@/components/sidebar";
@@ -36,6 +36,7 @@ const BASE_PROJECT: SidebarProject = {
   updatedAt: "2026-12-09T10:00:00Z",
   taskCount: 1,
   lastActivityAt: "2026-12-09T11:00:00Z",
+  archivedAt: null,
   tasks: [
     {
       id: "conv_1",
@@ -104,6 +105,21 @@ describe("sidebar", () => {
     expect(toggle.querySelector("svg")).not.toBeNull();
   });
 
+  it("keeps the vertical gap between navigation groups equal", () => {
+    render(<Sidebar projects={[BASE_PROJECT]} chats={[CHAT]} />);
+
+    const groups = [
+      screen.getByRole("heading", { name: "项目" }).parentElement,
+      screen.getByRole("heading", { name: "聊天" }).parentElement,
+      screen.getByRole("link", { name: "定时任务" }).parentElement,
+      screen.getByRole("link", { name: "设置" }).parentElement,
+    ];
+
+    for (const group of groups) {
+      expect(group).toHaveClass("mt-4");
+    }
+  });
+
   it("puts project-less chats under a collapsible chat menu", async () => {
     const user = userEvent.setup();
     render(<Sidebar projects={[BASE_PROJECT]} chats={[CHAT]} />);
@@ -140,7 +156,8 @@ describe("sidebar", () => {
     expect(chatList).not.toHaveTextContent("登录页改版方案");
   });
 
-  it("anchors sidebar action tooltips to the inside edge so they are not clipped", () => {
+  it("renders sidebar action tooltips in a body-level top layer so they cannot be clipped", async () => {
+    const user = userEvent.setup();
     render(<Sidebar projects={[BASE_PROJECT]} />);
 
     for (const name of [
@@ -149,12 +166,117 @@ describe("sidebar", () => {
       "在「官网改版」中新建任务",
       "项目操作「官网改版」",
     ]) {
-      const tooltip = screen
-        .getByRole("button", { name })
-        .querySelector('[role="tooltip"]');
-      expect(tooltip).not.toBeNull();
-      expect(tooltip).toHaveClass("right-0");
-      expect(tooltip).not.toHaveClass("left-1/2");
+      const button = screen.getByRole("button", { name });
+      await user.hover(button);
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip.parentElement).toBe(document.body);
+      expect(tooltip.closest("aside")).toBeNull();
+      expect(tooltip).toHaveClass("fixed", "z-[120]");
+      expect(button).toHaveAttribute("aria-describedby", tooltip.id);
+
+      await user.unhover(button);
+      await waitFor(() =>
+        expect(screen.queryByRole("tooltip")).not.toBeInTheDocument(),
+      );
+    }
+  });
+
+  it("renders conversation and chat tooltips in the same top layer", async () => {
+    const user = userEvent.setup();
+    render(<Sidebar projects={[BASE_PROJECT]} chats={[CHAT]} />);
+
+    const chatButton = screen.getByRole("button", {
+      name: "任务操作「没有项目归属的聊天」",
+    });
+    await user.hover(chatButton);
+    let tooltip = await screen.findByRole("tooltip");
+    expect(tooltip.parentElement).toBe(document.body);
+    expect(tooltip).toHaveClass("fixed", "z-[120]");
+    await user.unhover(chatButton);
+    await waitFor(() =>
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: "展开「官网改版」任务" }));
+    const taskButton = screen.getByRole("button", {
+      name: "任务操作「登录页改版方案」",
+    });
+    await user.hover(taskButton);
+    tooltip = await screen.findByRole("tooltip");
+    expect(tooltip.parentElement).toBe(document.body);
+    expect(tooltip.closest("aside")).toBeNull();
+    expect(tooltip).toHaveClass("fixed", "z-[120]");
+  });
+
+  it("shows the tooltip for a disabled add-task action", async () => {
+    const user = userEvent.setup();
+    render(<Sidebar projects={[{ ...BASE_PROJECT, folderStatus: "missing" }]} />);
+
+    const button = screen.getByRole("button", { name: "请先恢复项目文件夹" });
+    expect(button).toBeDisabled();
+
+    await user.hover(button);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip.parentElement).toBe(document.body);
+    expect(tooltip).toHaveTextContent("请先恢复项目文件夹");
+  });
+
+  it("keeps long tooltips inside the viewport near the right and bottom edges", async () => {
+    const user = userEvent.setup();
+    const longName = "这是一个非常非常长的项目名称用于验证提示语在浏览器视口边缘不会被截断";
+    const label = `项目操作「${longName}」`;
+    const original = HTMLElement.prototype.getBoundingClientRect;
+    const rect = (partial: Partial<DOMRect>): DOMRect =>
+      ({
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        toJSON: () => ({}),
+        ...partial,
+      }) as DOMRect;
+    const spy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.getAttribute("role") === "tooltip") {
+          return rect({ width: 300, height: 120, left: 0, top: 0, right: 300, bottom: 120 });
+        }
+        if (this.getAttribute("aria-label") === label) {
+          return rect({
+            left: window.innerWidth - 40,
+            top: window.innerHeight - 44,
+            width: 20,
+            height: 20,
+            right: window.innerWidth - 20,
+            bottom: window.innerHeight - 24,
+          });
+        }
+        return original.call(this);
+      });
+
+    try {
+      render(<Sidebar projects={[{ ...BASE_PROJECT, name: longName }]} />);
+      await user.hover(screen.getByRole("button", { name: label }));
+      const tooltip = await screen.findByRole("tooltip");
+      await waitFor(() => expect(tooltip.style.visibility).toBe("visible"));
+
+      const left = Number.parseFloat(tooltip.style.left);
+      const top = Number.parseFloat(tooltip.style.top);
+      expect(left).toBeGreaterThanOrEqual(8);
+      expect(left + 300).toBeLessThanOrEqual(window.innerWidth - 8);
+      expect(top).toBeGreaterThanOrEqual(8);
+      expect(top + 120).toBeLessThanOrEqual(window.innerHeight - 8);
+      expect(top).toBeLessThan(window.innerHeight - 44);
+      expect(tooltip.style.maxWidth).toBe("min(18rem, calc(100vw - 16px))");
+      expect(tooltip).toHaveClass("whitespace-normal", "break-words");
+      expect(tooltip).not.toHaveClass("whitespace-nowrap");
+      expect(tooltip).toHaveTextContent(label);
+    } finally {
+      spy.mockRestore();
     }
   });
 
@@ -236,9 +358,11 @@ describe("sidebar", () => {
     expect(panel).toHaveClass("opacity-0", "group-hover/icon:opacity-100");
     expect(panel).toHaveClass("group-focus-visible/icon:opacity-100");
 
-    const tooltip = expand.querySelector('[role="tooltip"]');
-    expect(tooltip).toHaveClass("left-full");
-    expect(tooltip).not.toHaveClass("right-0");
+    await user.hover(expand);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveAttribute("data-placement", "right");
+    expect(tooltip.parentElement).toBe(document.body);
+    expect(tooltip).toHaveClass("fixed", "z-[120]");
   });
 
   it("shows a single project entry in the collapsed rail and restores the list on click", async () => {
@@ -300,7 +424,7 @@ describe("sidebar", () => {
     await user.click(screen.getByRole("button", { name: "收起侧栏" }));
 
     const expand = screen.getByRole("button", { name: "展开侧栏" });
-    expect(expand.parentElement).toHaveClass("h-9");
+    expect(expand.parentElement?.parentElement).toHaveClass("h-9");
     expect(screen.getByRole("link", { name: "首页" })).toHaveClass("h-9");
     const projectEntry = screen.getByRole("button", { name: "项目" });
     expect(projectEntry).toHaveClass("h-9");
@@ -318,6 +442,47 @@ describe("sidebar", () => {
     expect(screen.getByRole("link", { name: "定时任务" }).parentElement).not.toHaveClass(
       "mt-4",
     );
+  });
+
+  it("shows a loading indicator on tasks and chats whose run is still active", async () => {
+    const user = userEvent.setup();
+    render(
+      <Sidebar
+        projects={[
+          {
+            ...BASE_PROJECT,
+            tasks: [{ ...BASE_PROJECT.tasks[0], runStatus: "running" }],
+          },
+        ]}
+        chats={[{ ...CHAT, runStatus: "queued" }]}
+      />,
+    );
+
+    const chatIndicator = screen.getByRole("status", { name: "排队中" });
+    expect(chatIndicator).toHaveAttribute("title", "排队中");
+    expect(chatIndicator.querySelector(".animate-spin")).not.toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "展开「官网改版」任务" }));
+
+    const taskIndicator = screen.getByRole("status", { name: "运行中" });
+    expect(taskIndicator).toHaveAttribute("title", "运行中");
+    expect(taskIndicator.querySelector(".animate-spin")).not.toBeNull();
+  });
+
+  it("hides the loading indicator once the run is no longer active", () => {
+    render(
+      <Sidebar
+        projects={[
+          {
+            ...BASE_PROJECT,
+            tasks: [{ ...BASE_PROJECT.tasks[0], runStatus: "done" }],
+          },
+        ]}
+        chats={[{ ...CHAT, runStatus: null }]}
+      />,
+    );
+
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("does not highlight the project row when viewing one of its tasks", async () => {
@@ -349,7 +514,7 @@ describe("project actions", () => {
     await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
 
     expect(screen.getByRole("menu", { name: "项目操作「官网改版」" })).toBeInTheDocument();
-    for (const label of ["编辑项目", "重新绑定文件夹", "在文件管理器中打开", "删除项目"]) {
+    for (const label of ["编辑项目", "重新绑定文件夹", "在文件管理器中打开", "归档项目", "删除项目"]) {
       expect(screen.getByRole("menuitem", { name: label })).toBeInTheDocument();
     }
   });
@@ -365,6 +530,105 @@ describe("project actions", () => {
     expect(menu.parentElement).toBe(document.body);
     expect(menu).toHaveAttribute("data-floating-root");
     expect(menu).toHaveClass("fixed");
+  });
+
+  it("archives a project from its action menu", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: {} }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[BASE_PROJECT]} />);
+
+    await user.click(screen.getByRole("button", { name: "项目操作「官网改版」" }));
+    await user.click(screen.getByRole("menuitem", { name: "归档项目" }));
+
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/projects/prj_1",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ archived: true }),
+      }),
+    );
+  });
+
+  it("archives and deletes a conversation from its row menu", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: {} }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Sidebar projects={[BASE_PROJECT]} />);
+
+    await user.click(screen.getByRole("button", { name: "展开「官网改版」任务" }));
+    await user.click(screen.getByRole("button", { name: "任务操作「登录页改版方案」" }));
+    await user.click(screen.getByRole("menuitem", { name: "归档任务" }));
+
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/conversations/conv_1",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ archived: true }),
+      }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "任务操作「登录页改版方案」" }));
+    await user.click(screen.getByRole("menuitem", { name: "删除任务" }));
+    const dialog = screen.getByRole("dialog", { name: "删除任务「登录页改版方案」？" });
+    await user.click(within(dialog).getByRole("button", { name: "删除任务" }));
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith("/api/conversations/conv_1", {
+        method: "DELETE",
+      }),
+    );
+  });
+
+  it("lists archived projects and conversations and restores them", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: {} }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <Sidebar
+        projects={[]}
+        archivedProjects={[{ ...BASE_PROJECT, archivedAt: "2026-12-10T00:00:00Z" }]}
+        archivedChats={[{ ...CHAT, archivedAt: "2026-12-10T00:00:00Z" } as SidebarChat]}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "收起已归档" })).toBeInTheDocument();
+    const list = screen.getByRole("list", { name: "已归档列表" });
+    expect(within(list).getByRole("link", { name: "官网改版" })).toBeInTheDocument();
+    expect(within(list).getByRole("link", { name: "没有项目归属的聊天" })).toBeInTheDocument();
+
+    const projectRow = within(list).getByRole("link", { name: "官网改版" }).parentElement!;
+    await user.click(within(projectRow).getByRole("button", { name: "恢复" }));
+    await waitFor(() => expect(nav.refresh).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/projects/prj_1",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ archived: false }),
+      }),
+    );
+
+    const chatRow = within(list).getByRole("link", { name: "没有项目归属的聊天" })
+      .parentElement!;
+    await user.click(within(chatRow).getByRole("button", { name: "恢复" }));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/conversations/conv_chat",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ archived: false }),
+      }),
+    );
   });
 
   it("supports arrow-key navigation inside the project menu", async () => {
@@ -480,6 +744,7 @@ describe("project actions", () => {
             createdAt: "2026-12-09T10:00:00Z",
             updatedAt: "2026-12-09T11:00:00Z",
             messageCount: 3,
+            latestRunStatus: "running",
           },
         ],
       }),
@@ -493,6 +758,7 @@ describe("project actions", () => {
     const drawer = await screen.findByRole("dialog", { name: "全部任务" });
     expect(drawer).toHaveTextContent("登录页改版方案");
     expect(drawer).toHaveTextContent("3 条消息");
+    expect(within(drawer).getByRole("status", { name: "运行中" })).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith("/api/projects/prj_1/conversations");
   });
 });

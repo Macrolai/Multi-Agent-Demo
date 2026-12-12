@@ -38,10 +38,14 @@ export function MobileMenuButton() {
 export function AppShell({
   projects,
   chats,
+  archivedProjects,
+  archivedChats,
   children,
 }: {
   projects: SidebarProject[];
   chats?: SidebarChat[];
+  archivedProjects?: SidebarProject[];
+  archivedChats?: SidebarChat[];
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -74,6 +78,8 @@ export function AppShell({
         <Sidebar
           projects={projects}
           chats={chats}
+          archivedProjects={archivedProjects}
+          archivedChats={archivedChats}
           mobileOpen={open}
           onMobileClose={() => setOpen(false)}
         />

@@ -133,6 +133,47 @@ describe("OpenAI-compatible streamer", () => {
     expect(result.text).toBe("第一段");
   });
 
+  it("stops promptly when cancellation arrives during a pending stream read", async () => {
+    const encoder = new TextEncoder();
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              data({ choices: [{ delta: { reasoning_content: "先分析" } }] }) +
+                data({ choices: [{ delta: { content: "第一段" } }] }),
+            ),
+          );
+        },
+        pull() {
+          return new Promise<void>(() => {});
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    let cancelled = false;
+    setTimeout(() => {
+      cancelled = true;
+    }, 50);
+
+    const result = await Promise.race([
+      createOpenAIStreamer(CONFIG).stream(
+        { system: "SYS", prompt: "PROMPT" },
+        { isCancelled: () => cancelled },
+      ),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error("stream cancellation timed out")), 1_000);
+      }),
+    ]);
+
+    expect(result).toEqual({
+      text: "第一段",
+      thinking: "先分析",
+      cancelled: true,
+    });
+  });
+
   it("rejects with a typed error when the gateway returns an error payload", async () => {
     vi.stubGlobal(
       "fetch",

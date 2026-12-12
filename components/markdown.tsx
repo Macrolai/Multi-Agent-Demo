@@ -1,22 +1,88 @@
+"use client";
+
 import type { ReactNode } from "react";
+import { copyText } from "@/lib/clipboard";
+import { showToast } from "@/components/toast";
+
+const LANGUAGE_LABELS: Record<string, string> = {
+  md: "Markdown",
+  markdown: "Markdown",
+  sh: "Shell",
+  shell: "Shell",
+  bash: "Shell",
+  zsh: "Shell",
+  console: "Shell",
+  json: "JSON",
+  ts: "TypeScript",
+  tsx: "TypeScript",
+  js: "JavaScript",
+  jsx: "JavaScript",
+  py: "Python",
+  python: "Python",
+  sql: "SQL",
+  yml: "YAML",
+  yaml: "YAML",
+  html: "HTML",
+  css: "CSS",
+};
+
+function languageLabel(language: string): string {
+  if (!language) return "代码";
+  return LANGUAGE_LABELS[language.toLowerCase()] ?? language;
+}
+
+function safeHref(url: string): string | null {
+  return /^(https?:\/\/|mailto:)/i.test(url) ? url : null;
+}
+
+const INLINE_PATTERN =
+  /(\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\[[^\]\n]+\]\([^)\s]+\)|\*[^*\n]+\*)/g;
 
 function inline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
   let last = 0;
-  let match: RegExpExecArray | null;
   let index = 0;
-  while ((match = pattern.exec(text)) !== null) {
+  let match: RegExpExecArray | null;
+  INLINE_PATTERN.lastIndex = 0;
+  while ((match = INLINE_PATTERN.exec(text)) !== null) {
     if (match.index > last) nodes.push(text.slice(last, match.index));
     const token = match[0];
+    const key = `${keyPrefix}-${index}`;
     if (token.startsWith("**")) {
-      nodes.push(<strong key={`${keyPrefix}-b-${index}`}>{token.slice(2, -2)}</strong>);
-    } else {
+      nodes.push(<strong key={`${key}-b`}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith("~~")) {
+      nodes.push(<del key={`${key}-s`}>{token.slice(2, -2)}</del>);
+    } else if (token.startsWith("`")) {
       nodes.push(
-        <code key={`${keyPrefix}-c-${index}`} className="rounded-xs bg-surface-tertiary px-1 font-mono text-code">
+        <code
+          key={`${key}-c`}
+          className="rounded-xs bg-surface-tertiary px-1 font-mono text-code"
+        >
           {token.slice(1, -1)}
         </code>,
       );
+    } else if (token.startsWith("[")) {
+      const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token);
+      const href = link ? safeHref(link[2]) : null;
+      if (link && href) {
+        nodes.push(
+          <a
+            key={`${key}-a`}
+            href={href}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-brand-text underline decoration-brand-tint30 underline-offset-2 hover:decoration-brand-text"
+          >
+            {link[1]}
+          </a>,
+        );
+      } else {
+        nodes.push(token);
+      }
+    } else if (token.startsWith("*")) {
+      nodes.push(<em key={`${key}-i`}>{token.slice(1, -1)}</em>);
+    } else {
+      nodes.push(token);
     }
     last = match.index + token.length;
     index += 1;
@@ -25,7 +91,52 @@ function inline(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-/** Minimal Markdown for agent output: headings, lists, quotes and paragraphs. */
+async function copyCode(code: string): Promise<void> {
+  const ok = await copyText(code);
+  showToast(ok ? "已复制代码" : "复制失败，请手动选择文本");
+}
+
+function CodeBlock({ code, language }: { code: string; language: string }) {
+  const label = languageLabel(language);
+  return (
+    <div className="overflow-hidden rounded-m border-[.5px] border-line-subtle bg-surface-tertiary">
+      <div className="flex items-center justify-between gap-2 border-b border-line-subtle px-2.5 py-1">
+        <span className="truncate text-caption text-ink-secondary">{label}</span>
+        <button
+          type="button"
+          aria-label="复制代码"
+          title={`复制 ${label}`}
+          onClick={() => void copyCode(code)}
+          className="press shrink-0 rounded-xs px-1.5 py-0.5 text-caption text-ink-tertiary transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+        >
+          复制
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-2.5 font-mono text-code leading-5 text-ink-primary">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function splitTableRow(row: string): string[] {
+  const trimmed = row.trim();
+  const inner = trimmed.startsWith("|") ? trimmed.slice(1) : trimmed;
+  const end = inner.endsWith("|") ? inner.slice(0, -1) : inner;
+  return end.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  if (!line.includes("|")) return false;
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{1,}:?$/.test(cell));
+}
+
+function isTableRow(line: string): boolean {
+  return line.trim().includes("|");
+}
+
+/** Minimal Markdown for agent output: headings, lists, quotes, tables and fenced code. */
 export function Markdown({ text }: { text: string }) {
   const lines = text.split("\n");
   const blocks: ReactNode[] = [];
@@ -59,30 +170,119 @@ export function Markdown({ text }: { text: string }) {
     }
   }
 
-  for (const raw of lines) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const raw = lines[index];
     const line = raw.trimEnd();
-    if (!line.trim()) {
+    const trimmed = line.trim();
+
+    // Fenced code block: ```lang … ```; an unclosed fence (streaming) still renders.
+    if (trimmed.startsWith("```")) {
       flush();
-      continue;
-    }
-    if (line.startsWith("## ")) {
-      flush();
+      const language = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      let cursor = index + 1;
+      while (cursor < lines.length && !lines[cursor].trimStart().startsWith("```")) {
+        codeLines.push(lines[cursor]);
+        cursor += 1;
+      }
       blocks.push(
-        <h3 key={`h3-${key++}`} className="text-h3 text-ink-primary">
-          {inline(line.slice(3), `h3-${key}`)}
-        </h3>,
+        <CodeBlock key={`code-${key++}`} code={codeLines.join("\n")} language={language} />,
       );
+      index = cursor;
       continue;
     }
-    if (line.startsWith("### ")) {
+
+    if (!trimmed) {
       flush();
-      blocks.push(
-        <h4 key={`h4-${key++}`} className="text-body-strong text-ink-primary">
-          {inline(line.slice(4), `h4-${key}`)}
-        </h4>,
-      );
       continue;
     }
+
+    // Markdown table: header row followed by a separator row.
+    if (isTableRow(line) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+      flush();
+      const headers = splitTableRow(line);
+      const rows: string[][] = [];
+      let cursor = index + 2;
+      while (cursor < lines.length && isTableRow(lines[cursor])) {
+        rows.push(splitTableRow(lines[cursor]));
+        cursor += 1;
+      }
+      const tableKey = `table-${key++}`;
+      blocks.push(
+        <div key={tableKey} className="overflow-x-auto rounded-m border-[.5px] border-line-subtle">
+          <table className="w-full border-collapse text-small text-ink-primary">
+            <thead>
+              <tr className="bg-surface-secondary">
+                {headers.map((header, cellIndex) => (
+                  <th
+                    key={`${tableKey}-h-${cellIndex}`}
+                    className="border-b border-line-subtle px-2.5 py-1.5 text-left font-medium"
+                  >
+                    {inline(header, `${tableKey}-h-${cellIndex}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, rowIndex) => (
+                <tr key={`${tableKey}-r-${rowIndex}`}>
+                  {headers.map((_, cellIndex) => (
+                    <td
+                      key={`${tableKey}-r-${rowIndex}-${cellIndex}`}
+                      className="border-b border-line-subtle px-2.5 py-1.5 align-top last:border-b-0"
+                    >
+                      {inline(row[cellIndex] ?? "", `${tableKey}-r-${rowIndex}-${cellIndex}`)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      index = cursor - 1;
+      continue;
+    }
+
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      flush();
+      blocks.push(<hr key={`hr-${key++}`} className="border-line-subtle" />);
+      continue;
+    }
+
+    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (heading) {
+      flush();
+      const level = heading[1].length;
+      const content = inline(heading[2], `h-${key}`);
+      if (level === 1) {
+        blocks.push(
+          <h2 key={`h2-${key++}`} className="text-h2 text-ink-primary">
+            {content}
+          </h2>,
+        );
+      } else if (level === 2) {
+        blocks.push(
+          <h3 key={`h3-${key++}`} className="text-h3 text-ink-primary">
+            {content}
+          </h3>,
+        );
+      } else if (level === 3) {
+        blocks.push(
+          <h4 key={`h4-${key++}`} className="text-body-strong text-ink-primary">
+            {content}
+          </h4>,
+        );
+      } else {
+        blocks.push(
+          <h5 key={`h5-${key++}`} className="text-body-strong text-ink-primary">
+            {content}
+          </h5>,
+        );
+      }
+      continue;
+    }
+
     if (line.startsWith("> ")) {
       flush();
       blocks.push(
@@ -95,6 +295,7 @@ export function Markdown({ text }: { text: string }) {
       );
       continue;
     }
+
     const ordered = line.match(/^\d+\.\s+(.*)$/);
     if (ordered) {
       if (!list || !list.ordered) {

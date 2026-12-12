@@ -396,11 +396,63 @@ export interface MergeWorkspaceInput {
   workspaceId: string;
   /** 合并目标目录；缺省表示调用方已完成落盘，仅更新状态。 */
   destinationDir?: string;
+  /** 不合并的工作区相对路径前缀，例如只交付产物、不交付 `outputs/` 暂存文件。 */
+  excludePrefixes?: string[];
+}
+
+const PROTECTED_SEGMENTS = new Set([".git", ".atoms-project.json"]);
+
+/** 根目录本身是符号链接时，所有写入都会离开指定目录；直接拒绝。 */
+function assertSafeDestinationRoot(root: string): void {
+  let entry: fs.Stats;
+  try {
+    entry = fs.lstatSync(root);
+  } catch {
+    return; // 不存在时由调用方创建
+  }
+  if (entry.isSymbolicLink()) {
+    throw new Error("合并目标根目录是符号链接，拒绝写入");
+  }
+  if (!entry.isDirectory()) {
+    throw new Error("合并目标根目录不是目录");
+  }
+}
+
+/**
+ * 单个路径的写入前预检：保留路径、目标目录内的符号链接、
+ * 中间路径不是目录、目标已存在同名目录，全部在写入前发现。
+ */
+function preflightMergePath(root: string, relativePath: string): void {
+  const segments = relativePath.split("/");
+  if (segments.some((segment) => PROTECTED_SEGMENTS.has(segment.toLowerCase()))) {
+    throw new Error(`合并目标包含平台保留路径：${relativePath}`);
+  }
+  let current = root;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = path.join(current, segments[index]);
+    let entry: fs.Stats;
+    try {
+      entry = fs.lstatSync(current);
+    } catch {
+      return; // 其余路径尚不存在，后续由 mkdir 在真实目录下创建
+    }
+    if (entry.isSymbolicLink()) {
+      throw new Error(`合并目标包含符号链接，拒绝写入：${relativePath}`);
+    }
+    const last = index === segments.length - 1;
+    if (last && entry.isDirectory()) {
+      throw new Error(`合并目标已存在同名目录：${relativePath}`);
+    }
+    if (!last && !entry.isDirectory()) {
+      throw new Error(`合并目标中间路径不是目录：${relativePath}`);
+    }
+  }
 }
 
 /**
  * 合并：仅在“已提交 + 测试通过 + 审查批准”后允许。
- * 有 destinationDir 时以临时文件 + rename 原子写入目标目录。
+ * 有 destinationDir 时先完成全部路径预检，再用“临时文件 + rename”落盘；
+ * 任一预检失败都不会写任何文件。
  */
 export function mergeWorkspace(db: DB, input: MergeWorkspaceInput): TaskWorkspace {
   const workspace = getWorkspace(db, input.workspaceId);
@@ -414,16 +466,44 @@ export function mergeWorkspace(db: DB, input: MergeWorkspaceInput): TaskWorkspac
   }
   if (input.destinationDir) {
     const destinationRoot = path.resolve(input.destinationDir);
+    assertSafeDestinationRoot(destinationRoot);
     fs.mkdirSync(destinationRoot, { recursive: true });
-    for (const file of listWorkspaceFiles(workspace.rootPath)) {
+    const excluded = input.excludePrefixes ?? [];
+    const files = listWorkspaceFiles(workspace.rootPath).filter(
+      (file) => !excluded.some((prefix) => file.relativePath.startsWith(prefix)),
+    );
+
+    // 第一阶段：任何一片路径不通过都直接失败，不产生半成品交付。
+    for (const file of files) {
       const target = path.resolve(destinationRoot, file.relativePath);
       if (target !== destinationRoot && !target.startsWith(`${destinationRoot}${path.sep}`)) {
         throw new Error(`合并路径越界：${file.relativePath}`);
       }
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      const temporary = `${target}.tmp-${randomUUID()}`;
-      fs.writeFileSync(temporary, file.content, { encoding: "utf8" });
-      fs.renameSync(temporary, target);
+      preflightMergePath(destinationRoot, file.relativePath);
+    }
+
+    // 第二阶段：先写临时文件，全部成功后再逐个 rename。
+    const pending: { temporary: string; target: string }[] = [];
+    try {
+      for (const file of files) {
+        const target = path.resolve(destinationRoot, file.relativePath);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        const temporary = `${target}.tmp-${randomUUID()}`;
+        fs.writeFileSync(temporary, file.content, { encoding: "utf8" });
+        pending.push({ temporary, target });
+      }
+      for (const item of pending) {
+        fs.renameSync(item.temporary, item.target);
+      }
+    } catch (error) {
+      for (const item of pending) {
+        try {
+          fs.unlinkSync(item.temporary);
+        } catch {
+          // 已 rename 或临时文件不存在
+        }
+      }
+      throw error;
     }
   }
   db.prepare(

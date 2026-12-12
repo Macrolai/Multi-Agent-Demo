@@ -48,6 +48,9 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   ensureColumn(db, "run", "trace_id", "TEXT");
   ensureColumn(db, "run", "usage_recorded", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "project", "tenant_id", "TEXT NOT NULL DEFAULT 'default'");
+  // 归档：只隐藏列表入口，数据与项目文件夹保持不变。
+  ensureColumn(db, "project", "archived_at", "TEXT");
+  ensureColumn(db, "conversation", "archived_at", "TEXT");
   ensureColumn(db, "task", "plan_version", "INTEGER NOT NULL DEFAULT 1");
   ensureColumn(db, "task", "requires_approval", "INTEGER NOT NULL DEFAULT 0");
   // T3：任务信封（预期产物、失败接管人、单次执行超时）。
