@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { DB } from "@/lib/db";
 import { nowIso } from "@/lib/db";
 import { verifyProjectFolder } from "@/lib/folders";
@@ -457,4 +459,97 @@ export function deleteConversation(
   }
   db.prepare("DELETE FROM conversation WHERE id = ?").run(id);
   return { ok: true };
+}
+
+const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "waiting_input"]);
+
+/**
+ * 删除普通任务中的一条消息，并级联清理它关联的云端产出与附件文件。
+ * 项目会话的产出落盘且属于项目资产，不允许随消息删除。
+ */
+export function deleteMessage(
+  db: DB,
+  id: string,
+): { ok: true; deletedArtifacts: number } | { ok: false; code: string; message: string; status: number } {
+  const row = db
+    .prepare(
+      "SELECT id, conversation_id, sender_type, sender_key, run_id FROM message WHERE id = ?",
+    )
+    .get(id) as
+    | {
+        id: string;
+        conversation_id: string;
+        sender_type: "user" | "agent" | "system";
+        sender_key: string | null;
+        run_id: string | null;
+      }
+    | undefined;
+  if (!row) return { ok: false, code: "message_not_found", message: "消息不存在", status: 404 };
+
+  const conversation = getConversation(db, row.conversation_id);
+  if (!conversation) {
+    return { ok: false, code: "conversation_not_found", message: "任务不存在", status: 404 };
+  }
+  if (conversation.projectId) {
+    return {
+      ok: false,
+      code: "project_message",
+      message: "项目任务的消息不支持删除，产出文件属于项目资产",
+      status: 409,
+    };
+  }
+  if (row.run_id) {
+    const run = db.prepare("SELECT status FROM run WHERE id = ?").get(row.run_id) as
+      | { status: string }
+      | undefined;
+    if (run && ACTIVE_RUN_STATUSES.has(run.status)) {
+      return { ok: false, code: "run_active", message: "任务执行中，暂不能删除消息", status: 409 };
+    }
+  }
+
+  // Agent 消息只清理本角色产出；用户消息触发整次 Run，清理该 Run 的全部云端产出。
+  const artifacts = (
+    row.sender_type === "agent" && row.sender_key
+      ? db
+          .prepare(
+            "SELECT id FROM artifact WHERE project_id IS NULL AND conversation_id = ? AND run_id = ? AND agent_key = ?",
+          )
+          .all(row.conversation_id, row.run_id, row.sender_key)
+      : row.run_id
+        ? db
+            .prepare(
+              "SELECT id FROM artifact WHERE project_id IS NULL AND conversation_id = ? AND run_id = ?",
+            )
+            .all(row.conversation_id, row.run_id)
+        : []
+  ) as { id: string }[];
+
+  const attachments = db
+    .prepare(
+      "SELECT id, storage_key FROM attachment WHERE message_id = ? OR id IN (SELECT attachment_id FROM message_attachment WHERE message_id = ?)",
+    )
+    .all(id, id) as { id: string; storage_key: string }[];
+
+  db.transaction(() => {
+    for (const attachment of attachments) {
+      db.prepare("DELETE FROM attachment WHERE id = ?").run(attachment.id);
+    }
+    for (const artifact of artifacts) {
+      db.prepare("DELETE FROM artifact WHERE id = ?").run(artifact.id);
+    }
+    db.prepare("DELETE FROM message WHERE id = ?").run(id);
+  })();
+
+  for (const attachment of attachments) {
+    const absolute = path.isAbsolute(attachment.storage_key)
+      ? attachment.storage_key
+      : path.join(/* turbopackIgnore: true */ process.cwd(), attachment.storage_key);
+    try {
+      fs.unlinkSync(absolute);
+    } catch {
+      // 磁盘文件删除尽力而为，失败不影响消息删除。
+    }
+  }
+
+  return { ok: true, deletedArtifacts: artifacts.length };
 }

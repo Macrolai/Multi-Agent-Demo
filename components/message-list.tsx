@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
 import { AGENTS, type AgentKey } from "@/lib/agents";
 import { Markdown } from "@/components/markdown";
 import { ArrowDownIcon, ArrowUpIcon } from "@/components/icons";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import type { MessageSummary } from "@/lib/conversations";
 import { ArtifactStatusLine, type ArtifactSummary } from "@/components/artifact-status-line";
 import { showToast } from "@/components/toast";
@@ -42,7 +44,13 @@ function QuoteBlock({ replyTo }: { replyTo: ReplyTargetSummary }) {
   );
 }
 
-function MessageActions({ message }: { message: MessageSummary }) {
+function MessageActions({
+  message,
+  onDelete,
+}: {
+  message: MessageSummary;
+  onDelete?: (message: MessageSummary) => void;
+}) {
   async function copy() {
     const ok = await copyText(message.contentMd);
     showToast(ok ? "已复制消息" : "复制失败，请手动选择文本");
@@ -104,6 +112,16 @@ function MessageActions({ message }: { message: MessageSummary }) {
       >
         复制
       </button>
+      {onDelete ? (
+        <button
+          type="button"
+          aria-label="删除消息"
+          onClick={() => onDelete(message)}
+          className="press h-6 rounded-m px-1.5 text-caption text-ink-tertiary transition-colors duration-120 hover:bg-danger-tint hover:text-danger"
+        >
+          删除
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -111,9 +129,11 @@ function MessageActions({ message }: { message: MessageSummary }) {
 function MessageRow({
   message,
   artifact,
+  onDelete,
 }: {
   message: MessageSummary;
   artifact?: ArtifactSummary;
+  onDelete?: (message: MessageSummary) => void;
 }) {
   if (message.senderType === "user") {
     return (
@@ -147,7 +167,7 @@ function MessageRow({
             </span>
           ) : null}
         </div>
-        <MessageActions message={message} />
+        <MessageActions message={message} onDelete={onDelete} />
       </div>
     );
   }
@@ -191,7 +211,7 @@ function MessageRow({
           <Markdown text={message.contentMd} />
           {artifact ? <ArtifactStatusLine artifact={artifact} /> : null}
         </div>
-        <MessageActions message={message} />
+        <MessageActions message={message} onDelete={onDelete} />
       </div>
     </div>
   );
@@ -202,6 +222,8 @@ interface MessageListProps {
   initial: MessagePage;
   footer?: ReactNode;
   artifacts?: ArtifactSummary[];
+  /** 普通任务允许删除消息；项目会话的产出属于项目资产，不提供删除。 */
+  deletable?: boolean;
 }
 
 function artifactForMessage(
@@ -222,7 +244,9 @@ export function MessageList({
   initial,
   footer,
   artifacts = [],
+  deletable = false,
 }: MessageListProps) {
+  const router = useRouter();
   const [items, setItems] = useState<MessageSummary[]>(initial.items);
   const [hasMore, setHasMore] = useState(initial.hasMore);
   const [totalBefore, setTotalBefore] = useState(initial.totalBefore);
@@ -230,6 +254,7 @@ export function MessageList({
   const [newBelow, setNewBelow] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const [scrollable, setScrollable] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<MessageSummary | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -333,17 +358,45 @@ export function MessageList({
     }
   }
 
-  function scrollToTop() {
+  function scrollToEdge(top: number) {
     const element = scrollRef.current;
-    if (element) element.scrollTop = 0;
-    syncScrollState();
+    if (!element) return;
+    if (typeof element.scrollTo === "function") {
+      const reduceMotion =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      element.scrollTo({ top, behavior: reduceMotion ? "auto" : "smooth" });
+    } else {
+      // 测试环境（jsdom）没有 scrollTo，回退为直接定位并同步按钮状态。
+      element.scrollTop = top;
+      syncScrollState();
+    }
+  }
+
+  function scrollToTop() {
+    atBottomRef.current = false;
+    scrollToEdge(0);
   }
 
   function scrollToBottom() {
-    const element = scrollRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
     setNewBelow(false);
-    syncScrollState();
+    scrollToEdge(scrollRef.current?.scrollHeight ?? 0);
+  }
+
+  async function confirmDelete(): Promise<string | null> {
+    if (!deleteTarget) return "消息不存在";
+    try {
+      const response = await fetch(`/api/messages/${deleteTarget.id}`, { method: "DELETE" });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) return payload?.error?.message ?? "删除失败，请重试";
+      setItems((previous) => previous.filter((item) => item.id !== deleteTarget.id));
+      setDeleteTarget(null);
+      showToast("消息已删除，关联产出文件已清理");
+      router.refresh();
+      return null;
+    } catch {
+      return "删除失败，请重试";
+    }
   }
 
   return (
@@ -383,6 +436,7 @@ export function MessageList({
               key={message.id}
               message={message}
               artifact={artifactForMessage(artifacts, message)}
+              onDelete={deletable ? setDeleteTarget : undefined}
             />
           ))}
 
@@ -405,6 +459,16 @@ export function MessageList({
           {atBottom ? <ArrowUpIcon size={16} /> : <ArrowDownIcon size={16} />}
         </button>
       ) : null}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="删除消息？"
+        description="删除后，该消息及其关联的产出文件将一并删除，且不可恢复。"
+        confirmLabel="删除"
+        destructive
+        onConfirm={confirmDelete}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

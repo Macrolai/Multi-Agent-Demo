@@ -34,7 +34,7 @@ import {
   POST as postMessage,
 } from "@/app/api/conversations/[id]/messages/route";
 import { getDb, resetDbForTests } from "@/lib/db";
-import { writeArtifact } from "@/lib/artifacts";
+import { getArtifact, writeArtifact } from "@/lib/artifacts";
 import { executeRun } from "@/lib/runs";
 import { GET as getRunRoute } from "@/app/api/runs/[id]/route";
 import { GET as eventsRoute } from "@/app/api/runs/[id]/events/route";
@@ -46,6 +46,7 @@ import { POST as retryRoute } from "@/app/api/runs/[id]/retry/route";
 import { GET as listArtifactsRoute } from "@/app/api/projects/[id]/artifacts/route";
 import { GET as getArtifactRoute } from "@/app/api/artifacts/[id]/route";
 import { GET as getArtifactFileRoute } from "@/app/api/artifacts/[id]/files/route";
+import { DELETE as deleteMessageRoute } from "@/app/api/messages/[id]/route";
 import { POST as retryArtifactRoute } from "@/app/api/artifacts/[id]/retry/route";
 import { POST as retryFailedRoute } from "@/app/api/projects/[id]/artifacts/retry-failed/route";
 import { MARKER_FILE } from "@/lib/folders";
@@ -801,6 +802,80 @@ describe("artifacts API", () => {
       { params: Promise.resolve({ id: project.id }) },
     );
     expect((await retryAll.json()).data.retried).toBe(0);
+  });
+
+  it("deletes an ordinary message together with its cloud artifacts", async () => {
+    const db = getDb();
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    const runId = "run_delete_cascade";
+    db.prepare(
+      "INSERT INTO run (id, conversation_id, user_input, status) VALUES (?, ?, ?, 'done')",
+    ).run(runId, conversation.id, "删除级联测试");
+    const messageId = "msg_delete_cascade";
+    db.prepare(
+      "INSERT INTO message (id, conversation_id, sender_type, sender_key, content_md, run_id, created_at) VALUES (?, ?, 'agent', 'martin', ?, ?, ?)",
+    ).run(messageId, conversation.id, "实现", runId, new Date().toISOString());
+    const artifact = await writeArtifact(db, {
+      projectId: null,
+      conversationId: conversation.id,
+      runId,
+      taskId: null,
+      agentKey: "martin",
+      seq: 1,
+      purpose: "实现",
+      contentMd: "```python file=scripts/crawl.py\nprint('ok')\n```",
+    });
+
+    const response = await deleteMessageRoute(
+      new Request(`http://localhost/api/messages/${messageId}`, { method: "DELETE" }),
+      { params: Promise.resolve({ id: messageId }) },
+    );
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.deleted_artifacts).toBe(1);
+
+    expect(getArtifact(db, artifact.id)).toBeNull();
+    const files = await getArtifactFileRoute(
+      new Request(
+        `http://localhost/api/artifacts/${artifact.id}/files?path=${encodeURIComponent("scripts/crawl.py")}`,
+      ),
+      { params: Promise.resolve({ id: artifact.id }) },
+    );
+    expect(files.status).toBe(404);
+    const remaining = db
+      .prepare("SELECT count(*) AS total FROM message WHERE id = ?")
+      .get(messageId) as { total: number };
+    expect(remaining.total).toBe(0);
+  });
+
+  it("refuses to delete messages in a project conversation", async () => {
+    const folder = path.join(workspace, "delete-message-project");
+    fs.mkdirSync(folder, { recursive: true });
+    const created = await postProject(
+      jsonRequest("http://localhost/api/projects", "POST", {
+        name: "删除保护项目",
+        folder_path: folder,
+      }),
+    );
+    const project = (await created.json()).data;
+    const conversationResponse = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", { project_id: project.id }),
+    );
+    const conversation = (await conversationResponse.json()).data;
+    const messageId = "msg_project_delete";
+    getDb()
+      .prepare(
+        "INSERT INTO message (id, conversation_id, sender_type, sender_key, content_md, run_id, created_at) VALUES (?, ?, 'user', NULL, ?, NULL, ?)",
+      )
+      .run(messageId, conversation.id, "项目消息", new Date().toISOString());
+
+    const response = await deleteMessageRoute(
+      new Request(`http://localhost/api/messages/${messageId}`, { method: "DELETE" }),
+      { params: Promise.resolve({ id: messageId }) },
+    );
+    expect(response.status).toBe(409);
   });
 
   it("returns a generated file from a conversation artifact", async () => {

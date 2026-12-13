@@ -451,6 +451,27 @@ describe("message list scroll controls", () => {
     expect(screen.queryByRole("button", { name: "回到底部" })).not.toBeInTheDocument();
   });
 
+  it("scrolls to the opposite edge with smooth animation", async () => {
+    render(<MessageList conversationId="conv_1" initial={INITIAL} />);
+    const scroll = screen.getByTestId("message-scroll");
+    stampScrollBox(scroll, { scrollHeight: 1000, clientHeight: 400 });
+    const scrollTo = vi.fn();
+    Object.defineProperty(scroll, "scrollTo", { configurable: true, value: scrollTo });
+
+    scroll.scrollTop = 600;
+    fireEvent.scroll(scroll);
+    await userEvent.click(screen.getByRole("button", { name: "回到顶部" }));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
+
+    scroll.scrollTop = 0;
+    fireEvent.scroll(scroll);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "回到底部" })).toBeInTheDocument(),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "回到底部" }));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "smooth" });
+  });
+
   it("keeps following the latest content while the footer grows at the bottom", () => {
     const callbacks: ResizeObserverCallback[] = [];
     class FakeResizeObserver {
@@ -486,5 +507,47 @@ describe("message list scroll controls", () => {
     box.scrollHeight = 1800;
     act(() => callbacks.forEach((callback) => callback([], {} as ResizeObserver)));
     expect(scroll.scrollTop).toBe(100);
+  });
+});
+
+describe("message deletion", () => {
+  it("deletes an ordinary message after confirmation", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { deleted_artifacts: 1 } }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MessageList
+        conversationId="conv_1"
+        deletable
+        initial={{
+          items: [message("msg_del", "用户目标")],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "删除消息" }));
+    expect(screen.getByText(/关联的产出文件将一并删除/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith("/api/messages/msg_del", { method: "DELETE" }),
+    );
+    await waitFor(() => expect(screen.queryByText("用户目标")).not.toBeInTheDocument());
+    expect(nav.refresh).toHaveBeenCalled();
+  });
+
+  it("does not offer deletion in project conversations", () => {
+    render(
+      <MessageList
+        conversationId="conv_1"
+        initial={{ items: [message("msg_proj", "项目消息")], hasMore: false, totalBefore: 0 }}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "删除消息" })).not.toBeInTheDocument();
   });
 });

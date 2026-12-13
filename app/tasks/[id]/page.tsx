@@ -129,6 +129,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
             key={conversation.id}
             conversationId={conversation.id}
             initial={visiblePage}
+            deletable={!project}
             artifacts={artifactSummaries}
             footer={
               active && latestRun ? (
