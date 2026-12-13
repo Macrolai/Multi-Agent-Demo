@@ -512,7 +512,7 @@ export function deleteMessage(
     row.sender_type === "agent" && row.sender_key
       ? db
           .prepare(
-            "SELECT id FROM artifact WHERE project_id IS NULL AND conversation_id = ? AND run_id = ? AND agent_key = ?",
+            "SELECT id FROM artifact WHERE project_id IS NULL AND conversation_id = ? AND run_id IS ? AND agent_key = ?",
           )
           .all(row.conversation_id, row.run_id, row.sender_key)
       : row.run_id
