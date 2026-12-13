@@ -34,6 +34,7 @@ import {
   POST as postMessage,
 } from "@/app/api/conversations/[id]/messages/route";
 import { getDb, resetDbForTests } from "@/lib/db";
+import { writeArtifact } from "@/lib/artifacts";
 import { executeRun } from "@/lib/runs";
 import { GET as getRunRoute } from "@/app/api/runs/[id]/route";
 import { GET as eventsRoute } from "@/app/api/runs/[id]/events/route";
@@ -44,6 +45,7 @@ import { POST as stopRoute } from "@/app/api/runs/[id]/stop/route";
 import { POST as retryRoute } from "@/app/api/runs/[id]/retry/route";
 import { GET as listArtifactsRoute } from "@/app/api/projects/[id]/artifacts/route";
 import { GET as getArtifactRoute } from "@/app/api/artifacts/[id]/route";
+import { GET as getArtifactFileRoute } from "@/app/api/artifacts/[id]/files/route";
 import { POST as retryArtifactRoute } from "@/app/api/artifacts/[id]/retry/route";
 import { POST as retryFailedRoute } from "@/app/api/projects/[id]/artifacts/retry-failed/route";
 import { MARKER_FILE } from "@/lib/folders";
@@ -799,6 +801,43 @@ describe("artifacts API", () => {
       { params: Promise.resolve({ id: project.id }) },
     );
     expect((await retryAll.json()).data.retried).toBe(0);
+  });
+
+  it("returns a generated file from a conversation artifact", async () => {
+    const created = await postConversation(
+      jsonRequest("http://localhost/api/conversations", "POST", {}),
+    );
+    const conversation = (await created.json()).data;
+    const artifact = await writeArtifact(getDb(), {
+      projectId: null,
+      conversationId: conversation.id,
+      runId: null,
+      taskId: null,
+      agentKey: "martin",
+      seq: 1,
+      purpose: "实现",
+      contentMd: "```python file=scripts/crawl.py\nprint('ok')\n```",
+    });
+
+    const response = await getArtifactFileRoute(
+      new Request(
+        `http://localhost/api/artifacts/${artifact.id}/files?path=${encodeURIComponent("scripts/crawl.py")}`,
+      ),
+      { params: Promise.resolve({ id: artifact.id }) },
+    );
+    expect(response.status).toBe(200);
+    const file = (await response.json()).data;
+    expect(file.path).toBe("scripts/crawl.py");
+    expect(file.content).toContain("print('ok')");
+    expect(file.storage).toBe("cloud");
+
+    const missing = await getArtifactFileRoute(
+      new Request(
+        `http://localhost/api/artifacts/${artifact.id}/files?path=${encodeURIComponent("scripts/none.py")}`,
+      ),
+      { params: Promise.resolve({ id: artifact.id }) },
+    );
+    expect(missing.status).toBe(404);
   });
 });
 

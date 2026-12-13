@@ -216,7 +216,6 @@ function artifactForMessage(
 }
 
 const NEAR_BOTTOM_PX = 80;
-const AT_TOP_PX = 8;
 
 export function MessageList({
   conversationId,
@@ -229,8 +228,8 @@ export function MessageList({
   const [totalBefore, setTotalBefore] = useState(initial.totalBefore);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [newBelow, setNewBelow] = useState(false);
-  const [atTop, setAtTop] = useState(true);
   const [atBottom, setAtBottom] = useState(true);
+  const [scrollable, setScrollable] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -244,7 +243,7 @@ export function MessageList({
     const bottom = element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
     atBottomRef.current = bottom;
     setAtBottom(bottom);
-    setAtTop(element.scrollTop <= AT_TOP_PX);
+    setScrollable(element.scrollHeight - element.clientHeight > NEAR_BOTTOM_PX);
     if (bottom) setNewBelow(false);
   }
 
@@ -391,35 +390,20 @@ export function MessageList({
         </div>
       </div>
 
-      {!atTop || !atBottom ? (
-        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex flex-col items-end gap-2 px-4 md:px-6">
-          {!atTop ? (
-            <button
-              type="button"
-              aria-label="回到顶部"
-              onClick={scrollToTop}
-              className="press pointer-events-auto inline-flex h-7 animate-pop items-center gap-1 rounded-full bg-surface-base px-2.5 text-caption text-ink-secondary shadow-card ring-1 ring-line-subtle transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
-            >
-              <ArrowUpIcon size={12} />
-              回到顶部
-            </button>
-          ) : null}
-          {!atBottom ? (
-            <button
-              type="button"
-              aria-label="回到底部"
-              onClick={scrollToBottom}
-              className={`press pointer-events-auto inline-flex h-7 animate-pop items-center gap-1 rounded-full px-2.5 text-caption transition-colors duration-120 ${
-                newBelow
-                  ? "bg-brand font-medium text-white shadow-brand hover:bg-brand-hover"
-                  : "bg-surface-base text-ink-secondary shadow-card ring-1 ring-line-subtle hover:bg-hover hover:text-ink-primary"
-              }`}
-            >
-              <ArrowDownIcon size={12} />
-              {newBelow ? "有新消息 ↓" : "回到底部"}
-            </button>
-          ) : null}
-        </div>
+      {scrollable ? (
+        <button
+          type="button"
+          aria-label={atBottom ? "回到顶部" : "回到底部"}
+          title={atBottom ? "回到顶部" : "回到底部"}
+          onClick={atBottom ? scrollToTop : scrollToBottom}
+          className={`press absolute right-4 bottom-4 z-10 inline-flex h-9 w-9 animate-pop items-center justify-center rounded-full shadow-pop ring-1 transition-colors duration-120 md:right-6 ${
+            newBelow
+              ? "bg-brand text-white ring-transparent hover:bg-brand-hover"
+              : "bg-surface-base text-ink-secondary ring-line-subtle hover:bg-hover hover:text-ink-primary"
+          }`}
+        >
+          {atBottom ? <ArrowUpIcon size={16} /> : <ArrowDownIcon size={16} />}
+        </button>
       ) : null}
     </div>
   );

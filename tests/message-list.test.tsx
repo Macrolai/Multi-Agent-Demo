@@ -129,6 +129,58 @@ describe("message list", () => {
     expect(screen.getByLabelText("config/defaults.json，已交付")).toBeInTheDocument();
   });
 
+  it("opens a generated file from the conversation", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: {
+          path: "src/crawl.py",
+          content: "print('hello')",
+          size: 14,
+          storage: "cloud",
+        },
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <MessageList
+        conversationId="conv_1"
+        artifacts={[
+          {
+            id: "art_1",
+            runId: "run_1",
+            taskId: "task_1",
+            agentKey: "mark",
+            seq: 1,
+            fileName: "01-mark-需求说明.md",
+            relativePath: "runs/x/01-mark-需求说明.md",
+            status: "written",
+            errorMessage: null,
+            storage: "cloud",
+            files: [{ path: "src/crawl.py", size: 14, status: "delivered" }],
+          },
+        ]}
+        initial={{
+          items: [
+            {
+              ...message("msg_2", "## 需求说明\n\n正文", "agent"),
+              runId: "run_1",
+            },
+          ],
+          hasMore: false,
+          totalBefore: 0,
+        }}
+      />,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "src/crawl.py，已保存" }));
+    await waitFor(() => expect(screen.getByText("print('hello')")).toBeInTheDocument());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/artifacts/art_1/files?path=src%2Fcrawl.py",
+    );
+  });
+
   it("shows server-managed output and files for an ordinary conversation", () => {
     render(
       <MessageList
@@ -372,30 +424,30 @@ describe("message list scroll controls", () => {
     });
   }
 
-  it("jumps back to the top and bottom from the floating controls", async () => {
+  it("shows a single circular arrow button that jumps to the opposite edge", async () => {
     render(<MessageList conversationId="conv_1" initial={INITIAL} />);
     const scroll = screen.getByTestId("message-scroll");
     stampScrollBox(scroll, { scrollHeight: 1000, clientHeight: 400 });
 
-    scroll.scrollTop = 0;
+    scroll.scrollTop = 600;
     fireEvent.scroll(scroll);
-    expect(screen.getByRole("button", { name: "回到底部" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "回到底部" })).not.toBeInTheDocument();
+    const toTop = screen.getByRole("button", { name: "回到顶部" });
+    expect(screen.getAllByRole("button", { name: /回到(顶部|底部)/ })).toHaveLength(1);
+
+    await userEvent.click(toTop);
+    expect(scroll.scrollTop).toBe(0);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "回到底部" })).toBeInTheDocument(),
+    );
     expect(screen.queryByRole("button", { name: "回到顶部" })).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "回到底部" }));
     expect(scroll.scrollTop).toBe(1000);
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "回到底部" })).not.toBeInTheDocument(),
+      expect(screen.getByRole("button", { name: "回到顶部" })).toBeInTheDocument(),
     );
-
-    scroll.scrollTop = 500;
-    fireEvent.scroll(scroll);
-    expect(screen.getByRole("button", { name: "回到顶部" })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "回到顶部" }));
-    expect(scroll.scrollTop).toBe(0);
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "回到顶部" })).not.toBeInTheDocument(),
-    );
+    expect(screen.queryByRole("button", { name: "回到底部" })).not.toBeInTheDocument();
   });
 
   it("keeps following the latest content while the footer grows at the bottom", () => {
