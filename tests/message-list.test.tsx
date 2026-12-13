@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageList } from "@/components/message-list";
@@ -357,5 +357,81 @@ describe("message context action", () => {
     } finally {
       window.removeEventListener("atoms:context-message", onContext);
     }
+  });
+});
+
+describe("message list scroll controls", () => {
+  function stampScrollBox(element: HTMLElement, box: { scrollHeight: number; clientHeight: number }) {
+    Object.defineProperty(element, "scrollHeight", {
+      configurable: true,
+      get: () => box.scrollHeight,
+    });
+    Object.defineProperty(element, "clientHeight", {
+      configurable: true,
+      get: () => box.clientHeight,
+    });
+  }
+
+  it("jumps back to the top and bottom from the floating controls", async () => {
+    render(<MessageList conversationId="conv_1" initial={INITIAL} />);
+    const scroll = screen.getByTestId("message-scroll");
+    stampScrollBox(scroll, { scrollHeight: 1000, clientHeight: 400 });
+
+    scroll.scrollTop = 0;
+    fireEvent.scroll(scroll);
+    expect(screen.getByRole("button", { name: "回到底部" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "回到顶部" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "回到底部" }));
+    expect(scroll.scrollTop).toBe(1000);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "回到底部" })).not.toBeInTheDocument(),
+    );
+
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+    expect(screen.getByRole("button", { name: "回到顶部" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "回到顶部" }));
+    expect(scroll.scrollTop).toBe(0);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "回到顶部" })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("keeps following the latest content while the footer grows at the bottom", () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    class FakeResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        callbacks.push(callback);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    render(
+      <MessageList
+        conversationId="conv_1"
+        initial={INITIAL}
+        footer={<div>运行中…</div>}
+      />,
+    );
+    const scroll = screen.getByTestId("message-scroll");
+    const box = { scrollHeight: 1000, clientHeight: 400 };
+    stampScrollBox(scroll, box);
+
+    scroll.scrollTop = 600;
+    fireEvent.scroll(scroll);
+    box.scrollHeight = 1400;
+    act(() => callbacks.forEach((callback) => callback([], {} as ResizeObserver)));
+    expect(scroll.scrollTop).toBe(1400);
+
+    // 用户主动上翻后不再抢走阅读位置。
+    scroll.scrollTop = 100;
+    fireEvent.scroll(scroll);
+    box.scrollHeight = 1800;
+    act(() => callbacks.forEach((callback) => callback([], {} as ResizeObserver)));
+    expect(scroll.scrollTop).toBe(100);
   });
 });

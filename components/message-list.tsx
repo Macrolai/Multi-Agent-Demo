@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AGENTS, type AgentKey } from "@/lib/agents";
 import { Markdown } from "@/components/markdown";
+import { ArrowDownIcon, ArrowUpIcon } from "@/components/icons";
 import type { MessageSummary } from "@/lib/conversations";
 import { ArtifactStatusLine, type ArtifactSummary } from "@/components/artifact-status-line";
 import { showToast } from "@/components/toast";
@@ -214,6 +215,9 @@ function artifactForMessage(
   return candidates.at(-1);
 }
 
+const NEAR_BOTTOM_PX = 80;
+const AT_TOP_PX = 8;
+
 export function MessageList({
   conversationId,
   initial,
@@ -225,23 +229,47 @@ export function MessageList({
   const [totalBefore, setTotalBefore] = useState(initial.totalBefore);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [newBelow, setNewBelow] = useState(false);
+  const [atTop, setAtTop] = useState(true);
+  const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const firstRenderRef = useRef(true);
   const prependingRef = useRef(false);
   const initialIdsRef = useRef(initial.items.map((message) => message.id).join(","));
 
-  useEffect(() => {
-    function onScroll() {
-      const element = scrollRef.current;
-      if (!element) return;
-      atBottomRef.current =
-        element.scrollHeight - element.scrollTop - element.clientHeight < 80;
-      if (atBottomRef.current) setNewBelow(false);
-    }
+  function syncScrollState() {
     const element = scrollRef.current;
-    element?.addEventListener("scroll", onScroll);
-    return () => element?.removeEventListener("scroll", onScroll);
+    if (!element) return;
+    const bottom = element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
+    atBottomRef.current = bottom;
+    setAtBottom(bottom);
+    setAtTop(element.scrollTop <= AT_TOP_PX);
+    if (bottom) setNewBelow(false);
+  }
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    function onScroll() {
+      syncScrollState();
+    }
+    syncScrollState();
+    element.addEventListener("scroll", onScroll, { passive: true });
+    return () => element.removeEventListener("scroll", onScroll);
+  }, []);
+
+  // 内容（尤其是运行中的 RunLive footer）高度变化时，只要用户仍在底部就继续跟随最新一条。
+  useEffect(() => {
+    const content = contentRef.current;
+    const element = scrollRef.current;
+    if (!content || !element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!atBottomRef.current || prependingRef.current) return;
+      element.scrollTop = element.scrollHeight;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
@@ -267,6 +295,7 @@ export function MessageList({
     } else {
       setNewBelow(true);
     }
+    syncScrollState();
   }, [items.length]);
 
   async function loadOlder() {
@@ -297,6 +326,7 @@ export function MessageList({
               scrollRef.current.scrollHeight - beforeHeight + beforeTop;
           }
           prependingRef.current = false;
+          syncScrollState();
         });
       });
     } finally {
@@ -304,16 +334,30 @@ export function MessageList({
     }
   }
 
+  function scrollToTop() {
+    const element = scrollRef.current;
+    if (element) element.scrollTop = 0;
+    syncScrollState();
+  }
+
   function scrollToBottom() {
     const element = scrollRef.current;
     if (element) element.scrollTop = element.scrollHeight;
     setNewBelow(false);
+    syncScrollState();
   }
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[740px] flex-col gap-6 px-4 py-6 md:px-6">
+      <div
+        ref={scrollRef}
+        data-testid="message-scroll"
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        <div
+          ref={contentRef}
+          className="mx-auto flex w-full max-w-[740px] flex-col gap-6 px-4 py-6 md:px-6"
+        >
           {items.length === 0 ? (
             <p className="py-8 text-center text-small text-ink-secondary">
               还没有消息，描述一个目标开始吧。
@@ -347,14 +391,35 @@ export function MessageList({
         </div>
       </div>
 
-      {newBelow ? (
-        <button
-          type="button"
-          onClick={scrollToBottom}
-          className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 animate-pop rounded-full bg-brand px-3 py-1.5 text-caption font-medium text-white shadow-brand"
-        >
-          有新消息 ↓
-        </button>
+      {!atTop || !atBottom ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex flex-col items-end gap-2 px-4 md:px-6">
+          {!atTop ? (
+            <button
+              type="button"
+              aria-label="回到顶部"
+              onClick={scrollToTop}
+              className="press pointer-events-auto inline-flex h-7 animate-pop items-center gap-1 rounded-full bg-surface-base px-2.5 text-caption text-ink-secondary shadow-card ring-1 ring-line-subtle transition-colors duration-120 hover:bg-hover hover:text-ink-primary"
+            >
+              <ArrowUpIcon size={12} />
+              回到顶部
+            </button>
+          ) : null}
+          {!atBottom ? (
+            <button
+              type="button"
+              aria-label="回到底部"
+              onClick={scrollToBottom}
+              className={`press pointer-events-auto inline-flex h-7 animate-pop items-center gap-1 rounded-full px-2.5 text-caption transition-colors duration-120 ${
+                newBelow
+                  ? "bg-brand font-medium text-white shadow-brand hover:bg-brand-hover"
+                  : "bg-surface-base text-ink-secondary shadow-card ring-1 ring-line-subtle hover:bg-hover hover:text-ink-primary"
+              }`}
+            >
+              <ArrowDownIcon size={12} />
+              {newBelow ? "有新消息 ↓" : "回到底部"}
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

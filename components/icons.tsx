@@ -96,6 +96,14 @@ export function ArrowUpIcon(props: IconProps) {
   );
 }
 
+export function ArrowDownIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M8 3v9.5M4 9l4 3.5L12 9" />
+    </svg>
+  );
+}
+
 export function PanelIcon(props: IconProps) {
   return (
     <svg {...base(props)}>
