@@ -5,6 +5,8 @@ import type { ProjectSummary } from "@/lib/projects";
 import { middleEllipsis, relativeTime } from "@/lib/format";
 import { FolderStatusBadge } from "@/components/folder-status-badge";
 import { ArtifactButton } from "@/components/artifact-button";
+import { ConversationArtifactsButton } from "@/components/conversation-artifacts";
+import type { ArtifactSummary } from "@/components/artifact-status-line";
 import { MobileMenuButton } from "@/components/app-shell";
 import { FolderIcon } from "@/components/icons";
 import { RunActivityIndicator } from "@/components/run-activity";
@@ -47,9 +49,11 @@ export function ProjectHeaderLeft({ project }: { project: ProjectSummary }) {
 export function TaskHeaderLeft({
   conversation,
   project,
+  artifacts = [],
 }: {
   conversation: ConversationSummary;
   project: ProjectSummary | null;
+  artifacts?: ArtifactSummary[];
 }) {
   return (
     <>
@@ -73,9 +77,12 @@ export function TaskHeaderLeft({
           <ArtifactButton project={project} />
         </>
       ) : (
-        <span className="rounded-full bg-surface-tertiary px-2 py-0.5 text-caption text-ink-secondary">
-          普通任务
-        </span>
+        <>
+          <span className="rounded-full bg-surface-tertiary px-2 py-0.5 text-caption text-ink-secondary">
+            普通任务
+          </span>
+          <ConversationArtifactsButton title={conversation.title} artifacts={artifacts} />
+        </>
       )}
     </>
   );

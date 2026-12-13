@@ -125,8 +125,9 @@ describe("message list", () => {
       />,
     );
 
-    expect(screen.getByLabelText("src/crawl.py，已交付")).toBeInTheDocument();
-    expect(screen.getByLabelText("config/defaults.json，已交付")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看 src/crawl.py" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看 config/defaults.json" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "下载 src/crawl.py" })).toBeInTheDocument();
   });
 
   it("opens a generated file from the conversation", async () => {
@@ -174,7 +175,7 @@ describe("message list", () => {
       />,
     );
 
-    await userEvent.click(screen.getByRole("button", { name: "src/crawl.py，已保存" }));
+    await userEvent.click(screen.getByRole("button", { name: "查看 src/crawl.py" }));
     await waitFor(() => expect(screen.getByText("print('hello')")).toBeInTheDocument());
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/artifacts/art_1/files?path=src%2Fcrawl.py",
@@ -214,7 +215,7 @@ describe("message list", () => {
     );
 
     expect(screen.getByText("✓ 已保存到云端")).toBeInTheDocument();
-    expect(screen.getByLabelText("cloud-only/crawl.py，已保存")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看 cloud-only/crawl.py" })).toBeInTheDocument();
     // 云端产出不暴露服务端相对路径。
     expect(screen.queryByText("runs/x/01-mark-需求说明.md")).not.toBeInTheDocument();
   });

@@ -53,6 +53,19 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
       ).length
     : 0;
   const recent = listConversations(db, { limit: 20 });
+  const artifactSummaries = artifacts.map((artifact) => ({
+    id: artifact.id,
+    runId: artifact.runId,
+    taskId: artifact.taskId,
+    agentKey: artifact.agentKey,
+    seq: artifact.seq,
+    fileName: artifact.fileName,
+    relativePath: artifact.relativePath,
+    status: artifact.status,
+    errorMessage: artifact.errorMessage,
+    storage: artifact.storage,
+    files: artifact.files,
+  }));
 
   const visibleItems = active
     ? page.items.filter(
@@ -88,7 +101,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
   return (
     <>
       <AppHeader
-        left={<TaskHeaderLeft conversation={conversation} project={project} />}
+        left={<TaskHeaderLeft conversation={conversation} project={project} artifacts={artifactSummaries} />}
         recent={recent}
         currentId={conversation.id}
       />
@@ -116,19 +129,7 @@ export default async function TaskPage({ params }: { params: Promise<{ id: strin
             key={conversation.id}
             conversationId={conversation.id}
             initial={visiblePage}
-            artifacts={artifacts.map((artifact) => ({
-              id: artifact.id,
-              runId: artifact.runId,
-              taskId: artifact.taskId,
-              agentKey: artifact.agentKey,
-              seq: artifact.seq,
-              fileName: artifact.fileName,
-              relativePath: artifact.relativePath,
-              status: artifact.status,
-              errorMessage: artifact.errorMessage,
-              storage: artifact.storage,
-              files: artifact.files,
-            }))}
+            artifacts={artifactSummaries}
             footer={
               active && latestRun ? (
                 <RunLive
