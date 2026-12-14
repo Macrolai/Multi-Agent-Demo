@@ -350,6 +350,7 @@ interface GateTaskRow {
   requires_approval: number;
   acceptance_status: string | null;
   expected_artifacts: string | null;
+  test_command?: string | null;
   risk_level?: string | null;
   risk_reasons_json?: string | null;
 }
@@ -425,10 +426,11 @@ export function evaluateTaskCompletionGate(
   const riskColumns = columnExists(db, "task", "risk_level")
     ? ", risk_level, risk_reasons_json"
     : "";
+  const testColumn = columnExists(db, "task", "test_command") ? ", test_command" : "";
   const task = db
     .prepare(
       `SELECT id, run_id, status, requires_approval, acceptance_status,
-              expected_artifacts${riskColumns}
+              expected_artifacts${testColumn}${riskColumns}
        FROM task WHERE id = ?`,
     )
     .get(taskId) as GateTaskRow | undefined;
@@ -493,6 +495,31 @@ export function evaluateTaskCompletionGate(
     issues.push({
       code: "independent_evidence_required",
       message: "验收要求独立验证证据，但账本中没有独立验证记录",
+    });
+  }
+
+  // T7：只有真实执行的测试/构建记录才算验证；Agent 自述与内容非空检查都不算。
+  const platformTestRecords = records.filter(
+    (record) =>
+      (record.kind === "test_output" || record.kind === "build_output") &&
+      record.sourceLevel !== "agent_claim",
+  );
+  if (task.test_command && platformTestRecords.length === 0) {
+    issues.push({
+      code: "missing_test_evidence",
+      message: `任务声明了测试命令「${task.test_command}」，但没有真实执行记录`,
+    });
+  }
+  const deliveredFileBlocks = records
+    .filter((record) => record.kind === "artifact")
+    .reduce((max, record) => {
+      const value = record.metadata.fileBlocks;
+      return typeof value === "number" && value > max ? value : max;
+    }, 0);
+  if (!task.test_command && deliveredFileBlocks > 0 && platformTestRecords.length === 0) {
+    issues.push({
+      code: "code_delivered_without_tests",
+      message: `任务交付了 ${deliveredFileBlocks} 个文件，但没有任何真实测试/构建证据`,
     });
   }
 
@@ -678,7 +705,10 @@ export function evaluateRunCompletionGate(
   ).value;
 
   let acceptanceStatus: RunAcceptanceStatus;
-  if (run.status === "failed" || run.status === "cancelled") {
+  if (run.status === "degraded") {
+    // 降级完成（LLM 超时/规划回退）不是正常成功，不允许进入可人工验收状态。
+    acceptanceStatus = "blocked";
+  } else if (run.status === "failed" || run.status === "cancelled") {
     acceptanceStatus = "not_required";
   } else if (run.status !== "done") {
     acceptanceStatus = "pending";
@@ -691,7 +721,18 @@ export function evaluateRunCompletionGate(
   }
 
   const issues: EvidenceGateIssue[] = [];
-  if (run.status !== "done" && run.status !== "failed" && run.status !== "cancelled") {
+  if (run.status === "degraded") {
+    issues.push({
+      code: "run_degraded",
+      message: "执行在 LLM 超时或回退下降级完成，不能视为成功",
+    });
+  }
+  if (
+    run.status !== "done" &&
+    run.status !== "degraded" &&
+    run.status !== "failed" &&
+    run.status !== "cancelled"
+  ) {
     issues.push({ code: "run_not_terminal", message: "执行尚未结束，完成门禁待评估" });
   }
   if (run.status === "done" && unfinished > 0) {

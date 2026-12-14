@@ -465,7 +465,8 @@ describe("T4 evidence during real execution", () => {
     expect(detail.acceptanceStatus).toBe("ready");
     expect(detail.tasks[0].acceptanceStatus).toBe("ready");
     const kinds = detail.evidence.map((record) => record.kind);
-    expect(kinds).toEqual(expect.arrayContaining(["claim", "commit", "diff", "test_output"]));
+    // T7：内容非空检查不再伪装成 test_output；真实测试由沙箱执行后才入账。
+    expect(kinds).toEqual(expect.arrayContaining(["claim", "commit", "diff", "artifact"]));
     expect(detail.evidence.every((record) => verifyEvidenceDigest(record))).toBe(true);
     expect(
       detail.evidence.every((record) => record.attemptId === detail.attempts[0].id),

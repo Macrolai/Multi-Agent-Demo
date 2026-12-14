@@ -81,6 +81,10 @@ export function createDatabase(file: string = defaultDbPath()): DB {
   ensureColumn(db, "compensation_action", "next_attempt_at", "TEXT");
   ensureColumn(db, "compensation_action", "lease_until", "TEXT");
   ensureColumn(db, "compensation_action", "unknown_reason", "TEXT");
+  // T7：任务能力声明与真实测试命令（argv 数组）；历史任务默认为空。
+  ensureColumn(db, "task", "required_capabilities", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "task", "test_command", "TEXT");
+  ensureColumn(db, "task", "test_args_json", "TEXT NOT NULL DEFAULT '[]'");
   backfillTaskEnvelopes(db);
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_run_event_attempt ON run_event(attempt_id)",

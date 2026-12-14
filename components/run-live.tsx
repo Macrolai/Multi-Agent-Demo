@@ -368,16 +368,18 @@ export function RunLive({
   const statusLabel =
     status === "done"
       ? "执行完成"
-      : status === "failed"
-        ? "执行失败"
-        : status === "cancelled"
-          ? "已停止"
-          : waitingApproval
-            ? "等待审批"
-            : `执行中${connection === "reconnecting" ? " · 重连中" : ""}`;
+      : status === "degraded"
+        ? "降级完成"
+        : status === "failed"
+          ? "执行失败"
+          : status === "cancelled"
+            ? "已停止"
+            : waitingApproval
+              ? "等待审批"
+              : `执行中${connection === "reconnecting" ? " · 重连中" : ""}`;
 
   const statusColor =
-    status === "failed"
+    status === "failed" || status === "degraded"
       ? "bg-danger"
       : status === "cancelled"
         ? "bg-ink-tertiary"

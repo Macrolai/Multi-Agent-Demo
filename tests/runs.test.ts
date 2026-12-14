@@ -275,7 +275,8 @@ describe("LLM-backed execution", () => {
     });
 
     const run = getRun(db, started.value.run.id)!;
-    expect(run.status).toBe("done");
+    // T7：配置了 LLM 但规划超时/失败时只能降级完成，不能显示正常成功。
+    expect(run.status).toBe("degraded");
     const events = listRunEvents(db, run.id);
     const thinking = events.filter(
       (event) => event.type === "agent.thinking" && event.agentKey !== "macro",
@@ -450,7 +451,8 @@ describe("dynamic Macro planning", () => {
     });
 
     const run = getRun(db, started.value.run.id)!;
-    expect(run.status).toBe("done");
+    // T7：已配置 LLM 但规划持续失败属于降级完成，不得显示为正常成功。
+    expect(run.status).toBe("degraded");
     expect(run.planSource).toBe("fallback");
     expect(run.planError).toContain("Macro 规划失败");
     const tasks = listRunTasks(db, run.id);

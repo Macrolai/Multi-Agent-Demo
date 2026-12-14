@@ -104,6 +104,23 @@ import {
 } from "@/lib/decisions";
 import { evaluateTaskPolicy } from "@/lib/policy";
 import {
+  emitPolicyResolved,
+  ensureRunPolicySnapshot,
+  freezeRunPolicy,
+} from "@/lib/security/policy-store";
+import {
+  defaultCapabilitiesForAgent,
+  evaluateCapability,
+  isCapability,
+  type Capability,
+} from "@/lib/security/policy-engine";
+import { CredentialBroker } from "@/lib/security/credential-broker";
+import { ToolGateway, ToolPolicyError } from "@/lib/tools/registry";
+import { createFsTools, FsPolicyError } from "@/lib/tools/fs";
+import { createCommandTool } from "@/lib/tools/command";
+import { createHttpTool } from "@/lib/tools/http";
+import type { SandboxExecution } from "@/lib/sandbox";
+import {
   hasPendingEscalation,
   listEscalationsForRun,
   startEscalation,
@@ -149,7 +166,6 @@ import {
   mergeWorkspace,
   recordWorkspaceTest,
   reviewWorkspace,
-  stageWorkspaceFile,
   workspaceRootDir,
   type TaskWorkspace,
 } from "@/lib/workspaces";
@@ -177,8 +193,10 @@ export type RunStatus =
   | "running"
   | "waiting_input"
   | "done"
+  | "degraded"
   | "failed"
   | "cancelled";
+const TERMINAL_RUN_STATUSES: RunStatus[] = ["done", "degraded", "failed", "cancelled"];
 export type TaskStatus = "todo" | "running" | "done" | "failed" | "skipped";
 
 export interface RunSummary {
@@ -236,6 +254,9 @@ export interface RunTask {
   /** T5：任务风险等级与可审计判定原因。 */
   riskLevel: RiskLevel;
   riskReasons: RiskReason[];
+  /** T7：任务声明的能力与可选真实测试命令。 */
+  requiredCapabilities: Capability[];
+  testCommand: { command: string; args: string[] } | null;
   /** 阶段 2：DAG 就绪状态。todo 且依赖全部成功时为 true。 */
   ready: boolean;
   /** 尚未满足的前置任务 id，用于页面展示“等待依赖”。 */
@@ -289,6 +310,9 @@ interface TaskRow {
   acceptance_status: string | null;
   risk_level?: string | null;
   risk_reasons_json?: string | null;
+  required_capabilities?: string | null;
+  test_command?: string | null;
+  test_args_json?: string | null;
   error_class: string | null;
   error_message: string | null;
   sort_order: number;
@@ -342,6 +366,13 @@ function toTask(row: TaskRow): RunTask {
     acceptanceStatus: (row.acceptance_status ?? "pending") as TaskAcceptanceStatus,
     riskLevel: (row.risk_level ?? "low") as RiskLevel,
     riskReasons: parseRiskReasons(row.risk_reasons_json),
+    requiredCapabilities: parseCapabilities(
+      row.required_capabilities,
+      row.assignee_key,
+    ),
+    testCommand: row.test_command
+      ? { command: row.test_command, args: parseStringArray(row.test_args_json ?? null) }
+      : null,
     errorClass: row.error_class,
     errorMessage: row.error_message,
     ready: row.status === "todo",
@@ -360,6 +391,52 @@ function parseStringArray(value: string | null): string[] {
       : [];
   } catch {
     return [];
+  }
+}
+
+/** T7：历史任务没有能力列或数据损坏时，退回该角色的最小默认能力。 */
+function parseCapabilities(
+  value: string | null | undefined,
+  agentKey: Exclude<AgentKey, "macro">,
+): Capability[] {
+  const parsed = parseStringArray(value ?? null).filter(isCapability);
+  return parsed.length > 0 ? parsed : defaultCapabilitiesForAgent(agentKey);
+}
+
+/** 声明了测试命令但未执行成功：任务必须失败，不得退回“内容非空即成功”。 */
+class TaskVerificationError extends Error {
+  readonly errorClass: "policy" | "permanent";
+  readonly code: string;
+
+  constructor(
+    message: string,
+    errorClass: "policy" | "permanent" = "permanent",
+    code = "test_failed",
+  ) {
+    super(message);
+    this.name = "TaskVerificationError";
+    this.errorClass = errorClass;
+    this.code = code;
+  }
+}
+
+/** 规划阶段的能力探测使用稳定操作名，实际工具调用会再按具体参数判定一次。 */
+function capabilityProbe(capability: Capability): { operation: string; resource: string } {
+  switch (capability) {
+    case "fs.read":
+    case "artifact.read":
+      return { operation: "read", resource: "workspace" };
+    case "fs.write":
+    case "artifact.write":
+      return { operation: "write", resource: "workspace" };
+    case "command.exec":
+      return { operation: "exec", resource: "workspace" };
+    case "git.commit":
+      return { operation: "commit", resource: "workspace" };
+    case "network.http":
+      return { operation: "request", resource: "egress" };
+    case "external.deploy":
+      return { operation: "deploy", resource: "deploy" };
   }
 }
 
@@ -499,6 +576,8 @@ export function startRunForConversation(
   );
   db.prepare("UPDATE message SET run_id = ? WHERE id = ?").run(runId, added.message.id);
   recordRunStarted(db, runId);
+  // T7：Run 创建即冻结策略快照；之后的配置变化不会扩大本次执行权限。
+  freezeRunPolicy(db, runId);
 
   const run = getRun(db, runId)!;
   if (process.env.ATOMS_EXECUTOR_DISABLED !== "1") {
@@ -565,6 +644,7 @@ export function createRun(
     trace.traceId,
   );
   recordRunStarted(db, id);
+  freezeRunPolicy(db, id);
   return getRun(db, id)!;
 }
 
@@ -827,12 +907,12 @@ async function generateSummary(
 function setRunStatus(db: DB, runId: string, status: RunStatus, errorMessage: string | null = null) {
   db.prepare("UPDATE run SET status = ?, finished_at = ?, error_message = ? WHERE id = ?").run(
     status,
-    ["done", "failed", "cancelled"].includes(status) ? nowIso() : null,
+    TERMINAL_RUN_STATUSES.includes(status) ? nowIso() : null,
     errorMessage,
     runId,
   );
   // 终态时记账并物化快照，页面/审计优先读取；失败不影响执行主链路。
-  if (["done", "failed", "cancelled"].includes(status)) {
+  if (TERMINAL_RUN_STATUSES.includes(status)) {
     try {
       recordRunUsageOnce(db, runId);
     } catch (error) {
@@ -916,7 +996,7 @@ export async function executeRun(
 ): Promise<RunSummary> {
   const existing = getRun(db, runId);
   if (!existing) throw new Error(`run not found: ${runId}`);
-  if (["done", "failed", "cancelled"].includes(existing.status)) return existing;
+  if (TERMINAL_RUN_STATUSES.includes(existing.status)) return existing;
   if (activeExecutions.has(runId)) return existing;
 
   const workerId = getWorkerId();
@@ -953,10 +1033,13 @@ async function executeRunBody(
 ): Promise<RunSummary> {
   const run = getRun(db, runId);
   if (!run) throw new Error(`run not found: ${runId}`);
-  if (["done", "failed", "cancelled"].includes(run.status)) return run;
+  if (TERMINAL_RUN_STATUSES.includes(run.status)) return run;
 
   const conversation = getConversation(db, run.conversationId);
   if (!conversation) throw new Error(`conversation not found: ${run.conversationId}`);
+
+  // T7：运行期只读取冻结快照；旧 Run 在首次执行时补冻结并记录 policy.resolved。
+  const runPolicy = ensureRunPolicySnapshot(db, runId);
 
   const delay = options.chunkDelayMs ?? 35;
   const context = projectContext(db, run.conversationId);
@@ -980,6 +1063,7 @@ async function executeRunBody(
     // T3：恢复入口先校验未开始任务的信封；不合规任务失败，不进入执行队列。
     const contractRejected = enforceRunTaskEnvelopes(db, runId);
     // 断点恢复：计划与任务已持久化，不重新规划，也不重跑已完成任务。
+    emitPolicyResolved(db, runPolicy);
     appendEvent(db, runId, "run.resumed", {
       payload: {
         taskCount: existingTasks.length,
@@ -1040,6 +1124,7 @@ async function executeRunBody(
       runId,
     );
     appendEvent(db, runId, "run.started", { payload: { input } });
+    emitPolicyResolved(db, runPolicy);
 
     // 上下文优先级：发送时快照 > 重试原 Run 快照 > 实时重建。
     const triggerMessageId =
@@ -1153,6 +1238,16 @@ async function executeRunBody(
       if (reply.cancelled || getRun(db, runId)?.cancelRequested) {
         setRunStatus(db, runId, "cancelled");
         appendEvent(db, runId, "run.cancelled", {});
+        scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
+        return getRun(db, runId)!;
+      }
+      if (reply.error) {
+        // 配置了 LLM 但调用失败时，离线文本不能当作回答成功的证据。
+        setRunStatus(db, runId, "failed", reply.error);
+        applyRunAcceptanceGate(db, runId);
+        appendEvent(db, runId, "run.failed", {
+          payload: { code: "llm_failed", message: reply.error },
+        });
         scheduleConversationSummary(db, run.conversationId, options.summaryStreamer);
         return getRun(db, runId)!;
       }
@@ -1471,6 +1566,97 @@ async function executeRunBody(
 
       // T5：风险分级先于策略与执行；判定结果持久化并进入审计事件。
       const risk = refreshTaskRisk(db, task.id);
+      // T7：按 Run 启动时冻结的策略快照校验任务声明的能力。
+      // 能力不足直接失败，需审批则暂停 Run；两者都不会被降级为成功。
+      const capabilityDecisions = task.requiredCapabilities.map((capability) => {
+        const probe = capabilityProbe(capability);
+        return evaluateCapability(runPolicy.snapshot, {
+          capability,
+          operation: probe.operation,
+          resource: probe.resource,
+        });
+      });
+      const deniedCapabilities = capabilityDecisions.filter(
+        (decision) => decision.decision === "deny",
+      );
+      if (deniedCapabilities.length > 0) {
+        const reason = deniedCapabilities.map((decision) => decision.reason).join("；");
+        db.prepare(
+          `UPDATE task SET status = 'failed', error_class = 'capability',
+                  error_message = ?, version = version + 1
+           WHERE id = ? AND status = 'todo'`,
+        ).run(reason, task.id);
+        for (const decision of deniedCapabilities) {
+          appendEvent(db, runId, "capability.denied", {
+            agentKey: task.assigneeKey,
+            taskId: task.id,
+            correlationId,
+            payload: {
+              capability: decision.capability,
+              operation: decision.operation,
+              resource: decision.resource,
+              rule: decision.rule,
+              reason: decision.reason,
+              policyPreset: runPolicy.snapshot.preset,
+              policyDigest: runPolicy.digest,
+            },
+          });
+        }
+        appendEvent(db, runId, "task.failed", {
+          agentKey: task.assigneeKey,
+          taskId: task.id,
+          correlationId,
+          payload: { code: "capability_denied", message: reason, error_class: "capability" },
+        });
+        return {
+          task,
+          status: "failed",
+          errorCode: "capability_denied",
+          errorClass: "capability",
+        };
+      }
+      const approvalCapabilities = capabilityDecisions.filter(
+        (decision) => decision.decision === "approval",
+      );
+      if (
+        approvalCapabilities.length > 0 &&
+        !hasApprovedDecision(db, runId, task.id)
+      ) {
+        requestApproval(db, {
+          runId,
+          taskId: task.id,
+          title: task.title,
+          agentKey: task.assigneeKey,
+          reason: approvalCapabilities.map((decision) => decision.reason).join("；"),
+          payload: {
+            planVersion: task.planVersion,
+            rule: "capability_approval",
+            requiredCapabilities: task.requiredCapabilities,
+            policyDigest: runPolicy.digest,
+            decisions: approvalCapabilities.map((decision) => ({
+              capability: decision.capability,
+              operation: decision.operation,
+              resource: decision.resource,
+              rule: decision.rule,
+            })),
+          },
+        });
+        return { task, status: "waiting" };
+      }
+      appendEvent(db, runId, "capability.granted", {
+        agentKey: task.assigneeKey,
+        correlationId,
+        payload: {
+          taskId: task.id,
+          capabilities: capabilityDecisions.map((decision) => ({
+            capability: decision.capability,
+            decision: decision.decision,
+            rule: decision.rule,
+          })),
+          policyPreset: runPolicy.snapshot.preset,
+          policyDigest: runPolicy.digest,
+        },
+      });
       // 阶段 4：策略门禁。拒绝直接终止任务；需要审批时暂停 Run，等待人工决策。
       const policy = evaluateTaskPolicy(task);
       if (policy.action === "deny") {
@@ -1775,15 +1961,12 @@ async function executeRunBody(
           let artifact: { id: string; relativePath: string; contentHash: string } | null = null;
           let artifactWritten = false;
           let artifactEffectId: string | null = null;
-          // T4：记录工作区的基线提交、diff 与测试事实，作为 platform_fact 证据。
+          // T4：记录工作区的基线提交、diff 与交付文件数，作为 platform_fact 证据。
           let workspaceEvidence: {
             workspaceId: string;
             baselineCommit: string;
             diffText: string | null;
-            testCommand: string | null;
-            testExitCode: number | null;
-            testOutput: string | null;
-            testStatus: string;
+            fileBlocks: number;
           } | null = null;
 
           // 文件交付：先解析校验，再暂存到 Attempt 工作区；只有审查通过并合并后才落到项目目录。
@@ -1795,19 +1978,36 @@ async function executeRunBody(
               ? `文件交付未通过校验：${delivery.errors[0].message}`
               : null;
 
-          // T2：完成流程的“产出提交 → 生成 diff → 执行测试 → 审查”，合并留到 Attempt 成功后。
+          // T2/T7：产出写入、diff、真实测试与审查统一经过 Tool Gateway，每一步都有审计事件。
           if (workspace) {
+            const workspaceId = workspace.id;
+            const gateway = new ToolGateway({
+              db,
+              runId,
+              taskId: task.id,
+              attemptId: started.id,
+              correlationId,
+              policy: runPolicy,
+              broker: CredentialBroker.fromEnv(),
+            })
+              .registerAll(createFsTools(workspace.rootPath))
+              .register(createCommandTool(db, workspaceId))
+              .register(createHttpTool());
             try {
-              stageWorkspaceFile(
-                db,
-                workspace.id,
-                workspaceOutputPath(index, task.assigneeKey, task.id),
-                reply.text,
+              const outputPath = workspaceOutputPath(index, task.assigneeKey, task.id);
+              await gateway.invoke(
+                "fs.write",
+                { path: outputPath, content: reply.text },
+                { resource: `workspace:${outputPath}` },
               );
               if (delivery.errors.length === 0 && delivery.blocks.length > 0) {
                 try {
                   for (const block of delivery.blocks) {
-                    stageWorkspaceFile(db, workspace.id, block.path, block.content);
+                    await gateway.invoke(
+                      "fs.write",
+                      { path: block.path, content: block.content },
+                      { resource: `workspace:${block.path}` },
+                    );
                   }
                 } catch (error) {
                   fileDeliveryError = `文件交付暂存失败：${
@@ -1816,31 +2016,68 @@ async function executeRunBody(
                   throw error;
                 }
               }
-              const committed = commitWorkspace(db, workspace.id);
+              const committed = commitWorkspace(db, workspaceId);
               const bytes = Buffer.byteLength(reply.text, "utf8");
               const contentValid = reply.text.trim().length > 0 && bytes <= 2 * 1024 * 1024;
-              const tested = recordWorkspaceTest(db, {
-                workspaceId: workspace.id,
-                command: "artifact-content-validation",
+              // 内容非空只是交付前检查，不是测试；不再伪装成 test_output 证据。
+              recordWorkspaceTest(db, {
+                workspaceId,
+                command: "workspace.content-check",
                 exitCode: contentValid ? 0 : 1,
                 output: `bytes=${bytes}`,
               });
+              let testStatus = contentValid ? "passed" : "failed";
+              // T7：任务声明了测试命令时，由沙箱真实执行，退出码决定任务成败。
+              if (task.testCommand) {
+                let execution: SandboxExecution;
+                try {
+                  execution = await gateway.invoke(
+                    "command.exec",
+                    {
+                      command: task.testCommand.command,
+                      args: task.testCommand.args,
+                      kind: "test",
+                      evidenceKey: `${started.id}:test`,
+                    },
+                    { resource: "workspace" },
+                  );
+                } catch (error) {
+                  throw new TaskVerificationError(
+                    `测试命令未执行或被策略拒绝：${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                    error instanceof ToolPolicyError ? "policy" : "permanent",
+                    error instanceof ToolPolicyError ? "capability_denied" : "test_not_executed",
+                  );
+                }
+                testStatus = execution.result;
+                recordWorkspaceTest(db, {
+                  workspaceId,
+                  command: execution.commandLine,
+                  exitCode: execution.exitCode ?? 1,
+                  output: [execution.stdout, execution.stderr].filter(Boolean).join("\n"),
+                });
+                if (execution.result !== "passed") {
+                  throw new TaskVerificationError(
+                    `测试未通过（exit ${execution.exitCode ?? execution.signal ?? "unknown"}${execution.timedOut ? "，超时" : ""}）`,
+                    "permanent",
+                    "test_failed",
+                  );
+                }
+              }
               if (contentValid) {
                 reviewWorkspace(db, {
-                  workspaceId: workspace.id,
+                  workspaceId,
                   reviewer: `agent:${task.assigneeKey}`,
                   decision: "approved",
                   note: "自动审查：内容非空且未超过 2MB",
                 });
               }
               workspaceEvidence = {
-                workspaceId: workspace.id,
+                workspaceId,
                 baselineCommit: workspace.baselineCommit,
                 diffText: committed.diffText,
-                testCommand: tested.testCommand,
-                testExitCode: tested.testExitCode,
-                testOutput: tested.testOutput,
-                testStatus: tested.testStatus,
+                fileBlocks: delivery.errors.length === 0 ? delivery.blocks.length : 0,
               };
               appendEvent(db, runId, "workspace.reviewed", {
                 agentKey: task.assigneeKey,
@@ -1848,15 +2085,71 @@ async function executeRunBody(
                 attemptId: started.id,
                 correlationId,
                 payload: {
-                  workspaceId: workspace.id,
+                  workspaceId,
                   decision: contentValid ? "approved" : "rejected",
                   diffBytes: committed.diffText?.length ?? 0,
+                  testStatus,
                 },
               });
             } catch (error) {
-              console.error("task workspace pipeline failed", workspace.id, error);
+              // 策略拒绝、路径逃逸与测试失败都必须让任务失败，不得退回“产物仍算成功”。
+              const failure =
+                error instanceof TaskVerificationError
+                  ? error
+                  : error instanceof ToolPolicyError
+                    ? new TaskVerificationError(
+                        `工具调用被策略拒绝：${error.message}`,
+                        "policy",
+                        "capability_denied",
+                      )
+                    : error instanceof FsPolicyError
+                      ? new TaskVerificationError(
+                          `文件操作被拒绝：${error.message}`,
+                          "policy",
+                          "path_denied",
+                        )
+                      : null;
+              if (failure) {
+                discardWorkspace(db, { workspaceId, reason: failure.code });
+                failTaskAttempt(db, {
+                  attemptId: started.id,
+                  fencingToken: started.fencingToken,
+                  errorClass: failure.errorClass,
+                  errorCode: failure.code,
+                  errorMessage: failure.message,
+                });
+                appendEvent(db, runId, "task.failed", {
+                  agentKey: task.assigneeKey,
+                  taskId: task.id,
+                  attemptId: started.id,
+                  correlationId,
+                  payload: {
+                    code: failure.code,
+                    message: failure.message,
+                    error_class: failure.errorClass,
+                  },
+                });
+                const escalation = startEscalation(db, {
+                  runId,
+                  taskId: task.id,
+                  attemptId: started.id,
+                  reason: failure.message,
+                  errorClass: failure.errorClass,
+                  errorCode: failure.code,
+                });
+                if (escalation.requiresHuman) {
+                  return { task, status: "escalated" };
+                }
+                return {
+                  task,
+                  status: "failed",
+                  errorCode: failure.code,
+                  errorClass: failure.errorClass,
+                };
+              }
+              console.error("task workspace pipeline failed", workspaceId, error);
               discardWorkspace(db, {
-                workspaceId: workspace.id,
+                workspaceId,
                 reason: "workspace_pipeline_failed",
               });
               workspace = null;
@@ -1929,19 +2222,8 @@ async function executeRunBody(
               metadata: {
                 workspaceId: workspaceEvidence.workspaceId,
                 diffBytes: workspaceEvidence.diffText?.length ?? 0,
+                fileBlocks: workspaceEvidence.fileBlocks,
               },
-            });
-            recordEvidence(db, {
-              ...evidenceBase,
-              kind: "test_output",
-              sourceLevel: "platform_fact",
-              result: workspaceEvidence.testStatus === "passed" ? "passed" : "failed",
-              command: workspaceEvidence.testCommand,
-              exitCode: workspaceEvidence.testExitCode,
-              summary: "工作区产物验证命令的实际输出",
-              content: workspaceEvidence.testOutput ?? "",
-              evidenceKey: `${started.id}:workspace:test`,
-              metadata: { workspaceId: workspaceEvidence.workspaceId },
             });
           }
           const completedAtomically = completeTaskAttempt(db, {
@@ -2063,6 +2345,10 @@ async function executeRunBody(
                 artifactId: artifact.id,
                 relativePath: artifact.relativePath,
                 artifactContentHash: artifact.contentHash,
+                fileBlocks: delivery.errors.length === 0 ? delivery.blocks.length : 0,
+                testCommand: task.testCommand
+                  ? [task.testCommand.command, ...task.testCommand.args].join(" ")
+                  : null,
               },
             });
           }
@@ -2388,9 +2674,24 @@ async function executeRunBody(
     contentMd: summary,
   });
   await persistRunArtifacts(db, runId, context?.id ?? null);
-  setRunStatus(db, runId, "done");
+  // T7：配置了 LLM 但规划降级（超时/输出不合法）时，Run 只能标记 degraded，
+  // 不能显示为正常完成；真正的离线模式（未配置 LLM）仍按 done 交付。
+  const finalRun = getRun(db, runId);
+  const planError = finalRun?.planError ?? null;
+  const degradedReason =
+    finalRun?.planSource === "fallback" &&
+    planError &&
+    !planError.startsWith("未配置 LLM")
+      ? planError
+      : null;
+  setRunStatus(db, runId, degradedReason ? "degraded" : "done", degradedReason);
   refreshRunRisk(db, runId);
   applyRunAcceptanceGate(db, runId);
+  if (degradedReason) {
+    appendEvent(db, runId, "run.degraded", {
+      payload: { reason: degradedReason, planSource: finalRun?.planSource ?? null },
+    });
+  }
   appendEvent(db, runId, "run.completed", { payload: { summary, thinking } });
   db.prepare("UPDATE conversation SET updated_at = ? WHERE id = ?").run(
     nowIso(),

@@ -15,6 +15,11 @@ import {
   type FailureTakeoverKey,
 } from "@/lib/task-envelope";
 import type { LlmConfig, LlmStreamer } from "@/lib/llm";
+import {
+  defaultCapabilitiesForAgent,
+  isCapability,
+  type Capability,
+} from "@/lib/security/policy-engine";
 
 export type WorkerAgentKey = Exclude<AgentKey, "macro">;
 export type PlanSource = "llm" | "fallback" | "direct";
@@ -44,6 +49,10 @@ export interface PlannedTask {
   externalSideEffects?: boolean;
   sensitiveData?: boolean;
   tokenBudget?: number;
+  /** T7：任务执行所需能力；缺省按 Agent 角色推导。 */
+  requiredCapabilities?: Capability[];
+  /** T7：可选的测试命令（argv 直传，不经 shell）；由沙箱真实执行并产出证据。 */
+  testCommand?: { command: string; args: string[] } | null;
 }
 
 export interface PlanOutcome {
@@ -86,8 +95,10 @@ const PLAN_SYSTEM_PROMPT = [
   "你是 Atoms 多 Agent 团队的 Macro，负责拆解与协调。",
   "根据用户的真实需求，把工作分配给最合适的 Agent；不要机械地给每个 Agent 平均派活。",
   "只输出严格 JSON（不要 markdown 代码块、不要解释文字），格式：",
-  '{"tasks":[{"id":"t1","title":"短标题","goal":"任务目标","assignee":"mark","rationale":"为什么由该 Agent 负责","instructions":"执行说明","acceptance_criteria":["可验收标准"],"expected_artifacts":["预期产物文件名或说明"],"depends_on":[],"failure_takeover":"mark","timeout_minutes":10,"requires_approval":false}]}',
+  '{"tasks":[{"id":"t1","title":"短标题","goal":"任务目标","assignee":"mark","rationale":"为什么由该 Agent 负责","instructions":"执行说明","acceptance_criteria":["可验收标准"],"expected_artifacts":["预期产物文件名或说明"],"depends_on":[],"failure_takeover":"mark","timeout_minutes":10,"requires_approval":false,"required_capabilities":["fs.read"],"test_command":{"command":"npm","args":["test"]}}]}',
   "规则：1–8 项任务；id 唯一；assignee 只能是 mark/michael/martin/max；依赖只能引用已出现的 id 且不能成环；没有依赖时 depends_on 为空数组；只有高风险或需要人工确认的任务才把 requires_approval 设为 true。",
+  "required_capabilities 可选，只能是 fs.read/fs.write/command.exec/network.http/artifact.read/artifact.write/git.commit/external.deploy；省略时按角色使用默认最小能力。",
+  "test_command 可选，只在任务必须运行真实测试时给出：command 是可执行文件名，args 是参数数组，不得写成 shell 字符串；平台会真实执行并以退出码判定成败。",
   "每项任务必须给出 expected_artifacts（至少一项）、failure_takeover（失败时接管的 Agent，可用 mark/michael/martin/max/macro）与 timeout_minutes（1–1440，单次执行预算）。",
 ].join("\n");
 
@@ -162,6 +173,59 @@ function stringArray(value: unknown, field: string): string[] {
     throw new PlanValidationError(`任务缺少 ${field} 数组`);
   }
   return value.map((item) => requiredString(item, field, 500));
+}
+
+const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** T7：显式声明的能力必须全部合法；缺省按 Agent 角色给出最小默认集。 */
+function capabilityList(value: unknown, agentKey: WorkerAgentKey): Capability[] {
+  if (value === undefined || value === null) {
+    return defaultCapabilitiesForAgent(agentKey);
+  }
+  if (!Array.isArray(value)) {
+    throw new PlanValidationError("required_capabilities 必须是数组");
+  }
+  const capabilities = value.map((item) => {
+    if (!isCapability(item)) {
+      throw new PlanValidationError(`未知能力：${String(item)}`);
+    }
+    return item;
+  });
+  return Array.from(new Set(capabilities));
+}
+
+/**
+ * T7：测试命令只接受「可执行文件名 + argv 数组」，不接受 shell 字符串：
+ * 避免 `npm test && rm -rf` 之类的拼接在沙箱内被解释。
+ */
+function testCommandFor(
+  item: Record<string, unknown>,
+): { command: string; args: string[] } | null {
+  const rawObject = item.test_command ?? item.testCommand;
+  let command: unknown;
+  let args: unknown;
+  if (rawObject && typeof rawObject === "object" && !Array.isArray(rawObject)) {
+    const object = rawObject as Record<string, unknown>;
+    command = object.command;
+    args = object.args ?? [];
+  } else if (rawObject !== undefined && rawObject !== null) {
+    command = rawObject;
+    args = item.test_args ?? item.testArgs ?? [];
+  } else {
+    return null;
+  }
+  if (typeof command !== "string" || !COMMAND_NAME.test(command.trim())) {
+    throw new PlanValidationError("test_command 必须是可执行文件名，不能包含路径或空格");
+  }
+  if (!Array.isArray(args) || args.length > 256) {
+    throw new PlanValidationError("test_args 必须是最多 256 项的字符串数组");
+  }
+  for (const arg of args) {
+    if (typeof arg !== "string" || arg.length > 8192 || arg.includes("\0")) {
+      throw new PlanValidationError("test_args 每项必须是不超过 8192 字符的字符串");
+    }
+  }
+  return { command: command.trim(), args: args as string[] };
 }
 
 function normalize(value: string): string {
@@ -313,6 +377,11 @@ export function validatePlanPayload(payload: unknown): PlannedTask[] {
         item.external_side_effects === true || item.externalSideEffects === true,
       sensitiveData: item.sensitive_data === true || item.sensitiveData === true,
       tokenBudget,
+      requiredCapabilities: capabilityList(
+        item.required_capabilities ?? item.requiredCapabilities,
+        key,
+      ),
+      testCommand: testCommandFor(item),
     };
   });
 
@@ -389,6 +458,8 @@ function directPlan(agent: WorkerAgentKey, input: string): PlanOutcome {
         failureTakeoverKey: "macro",
         timeoutMs: DEFAULT_TASK_TIMEOUT_MS,
         requiresApproval: false,
+        requiredCapabilities: defaultCapabilitiesForAgent(agent),
+        testCommand: null,
       },
     ],
   };
@@ -413,6 +484,8 @@ function fallbackPlan(input: string, reason: string): PlanOutcome {
     failureTakeoverKey: "macro",
     timeoutMs: DEFAULT_TASK_TIMEOUT_MS,
     requiresApproval: false,
+    requiredCapabilities: defaultCapabilitiesForAgent(task.assigneeKey),
+    testCommand: null,
   }));
   return {
     kind: legacy.kind,

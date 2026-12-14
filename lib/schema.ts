@@ -167,6 +167,10 @@ CREATE TABLE IF NOT EXISTS task (
   risk_scored_at TEXT,
   error_class TEXT,
   error_message TEXT,
+  -- T7：任务声明的能力与可选的真实测试命令（argv 数组，不经 shell）。
+  required_capabilities TEXT NOT NULL DEFAULT '[]',
+  test_command TEXT,
+  test_args_json TEXT NOT NULL DEFAULT '[]',
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
@@ -575,6 +579,34 @@ CREATE TABLE IF NOT EXISTS app_setting (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- T7：Run 启动时冻结的策略快照（只追加，运行期配置变化不扩大权限）。
+CREATE TABLE IF NOT EXISTS run_policy_snapshot (
+  run_id TEXT PRIMARY KEY REFERENCES run(id) ON DELETE CASCADE,
+  preset TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- T7：一次性、短期、参数绑定的审批令牌。
+CREATE TABLE IF NOT EXISTS approval_grant (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+  task_id TEXT,
+  capability TEXT NOT NULL,
+  target TEXT NOT NULL,
+  arg_digest TEXT NOT NULL,
+  policy_digest TEXT NOT NULL,
+  max_uses INTEGER NOT NULL DEFAULT 1,
+  uses INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_approval_grant_run ON approval_grant(run_id, expires_at);
 `;
 
 export const AGENT_PROFILES = [

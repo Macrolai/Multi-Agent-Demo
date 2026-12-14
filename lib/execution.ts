@@ -83,11 +83,8 @@ export function createLlmAgentAdapter(options: {
         effectiveLlmConfig(options.db),
       );
       const cancelled = Boolean(hooks.isCancelled?.());
-      const status = cancelled
-        ? "cancelled"
-        : reply.error && !reply.text.trim()
-          ? "failed"
-          : "succeeded";
+      // T7：LLM 超时/失败即降级，即使已经流出部分正文也不能算成功。
+      const status = cancelled ? "cancelled" : reply.error ? "failed" : "succeeded";
       return {
         text: reply.text,
         thinking: reply.thinking,
